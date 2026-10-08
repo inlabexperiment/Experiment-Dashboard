@@ -320,7 +320,7 @@ if st.sidebar.button("Refresh Data", use_container_width=True):
     st.rerun()
 
 # ----------------------------------------------------------------------------
-# Tab: Dashboard
+# Tab 1: Dashboard
 # ----------------------------------------------------------------------------
 def dashboard_tab():
     s_utc = local_to_utc(datetime.combine(start_d, time(0, 0)))
@@ -356,7 +356,60 @@ def dashboard_tab():
             st.plotly_chart(fig_macro, use_container_width=True)
 
 # ----------------------------------------------------------------------------
-# Tab: Manual Data (Separate MP vs Macro Plots)
+# Tab 2: Enter Data (Paper Datasheet Grid Entry)
+# ----------------------------------------------------------------------------
+def data_entry_tab():
+    st.subheader("Paper Datasheet Entry")
+    c1, c2 = st.columns(2)
+    s_date = c1.date_input("Sample Date", value=now_local_date(), key="entry_date")
+    s_time = c2.time_input("Sample Time", value=time(9, 0), key="entry_time")
+
+    s_date_str = str(s_date)
+    s_time_str = s_time.strftime("%H:%M:%S")
+
+    existing_df = load_sheet(s_date_str)
+    
+    # Grid Template Matrix
+    grid = pd.DataFrame(index=ALL_IDS, columns=MANUAL_PARAMS)
+    if not existing_df.empty:
+        for _, r in existing_df.iterrows():
+            if r["aquarium_id"] in grid.index and r["parameter"] in grid.columns:
+                grid.loc[r["aquarium_id"], r["parameter"]] = r["value"]
+
+    st.write("Enter values directly into the table below (leave empty for unmeasured parameters):")
+    edited_df = st.data_editor(grid, height=500, use_container_width=True)
+
+    b1, b2 = st.columns([1, 4])
+    if b1.button("Save Measurements", type="primary"):
+        try:
+            # Delete existing records for this date first to avoid duplicate keys
+            delete_rows("measurements", {"sample_date": f"eq.{s_date_str}"})
+            
+            rows_to_insert = []
+            for aq_id in edited_df.index:
+                for param_name in edited_df.columns:
+                    val = edited_df.loc[aq_id, param_name]
+                    if pd.notna(val) and str(val).strip() != "":
+                        rows_to_insert.append({
+                            "sample_date": s_date_str,
+                            "sample_time": s_time_str,
+                            "aquarium_id": aq_id,
+                            "parameter": param_name,
+                            "value": float(val),
+                        })
+            
+            if rows_to_insert:
+                for r in rows_to_insert:
+                    insert_row("measurements", r)
+                st.success(f"Successfully saved {len(rows_to_insert)} measurements for {s_date_str}!")
+            else:
+                st.info("No data points entered.")
+            clear_manual_caches()
+        except Exception as e:
+            st.error(f"Error saving data: {e}")
+
+# ----------------------------------------------------------------------------
+# Tab 3: Manual Data Analysis
 # ----------------------------------------------------------------------------
 def manual_tab():
     st.subheader("Manual Data Analysis")
@@ -389,21 +442,4 @@ def manual_tab():
                 name=f"{aq} ({full_c})",
                 marker=dict(symbol=shape, size=8, color=color, line=dict(width=1, color="black")),
                 line=dict(color=color, width=1.2),
-                hovertemplate=f"<b>Aquarium {aq}</b><br>Content: {full_c}<br>Date: %{{x|%Y-%m-%d}}<br>{param}: %{{y}}<extra></extra>"
-            ))
-        fig.update_layout(title=title, height=450, yaxis_title=param, legend=dict(orientation="h", y=-0.3))
-        return fig
-
-    with col1:
-        st.plotly_chart(render_manual_exp(df, "Microplastic Experiment (Dev 1-4)", [1, 2, 3, 4]), use_container_width=True)
-    with col2:
-        st.plotly_chart(render_manual_exp(df, "Macroplastic Experiment (Dev 5-8)", [5, 6, 7, 8]), use_container_width=True)
-
-# ----------------------------------------------------------------------------
-# Main Navigation
-# ----------------------------------------------------------------------------
-t1, t2, t3, t4 = st.tabs(["Dashboard", "Enter data", "Manual data", "Sensor exclusions"])
-with t1: dashboard_tab()
-with t2: st.info("Paper datasheet entry tab")
-with t3: manual_tab()
-with t4: st.info("Exclusions tab")
+                hovertemplate
