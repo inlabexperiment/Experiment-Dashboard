@@ -472,12 +472,18 @@ def exclusions_tab():
         sensor_key = c1.selectbox("Sensor", list(SENSORS.keys()), format_func=lambda x: SENSORS[x])
         reason = c2.text_input("Reason", placeholder="Maintenance, probe error, etc.")
         
-        c3, c4 = st.columns(2)
-        start_dt = c3.datetime_input("Start Time", value=datetime.now() - timedelta(hours=1))
-        end_dt = c4.datetime_input("End Time", value=datetime.now())
+        col_s1, col_s2 = st.columns(2)
+        start_d = col_s1.date_input("Start Date", value=now_local_date())
+        start_t = col_s2.time_input("Start Time", value=time(0, 0))
+
+        col_e1, col_e2 = st.columns(2)
+        end_d = col_e1.date_input("End Date", value=now_local_date())
+        end_t = col_e2.time_input("End Time", value=time(23, 59))
         
         if st.form_submit_button("Add Exclusion"):
             try:
+                start_dt = datetime.combine(start_d, start_t)
+                end_dt = datetime.combine(end_d, end_t)
                 insert_row("exclusions", {
                     "sensor": sensor_key,
                     "start_time": start_dt.isoformat(),
