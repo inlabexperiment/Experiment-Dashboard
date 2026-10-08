@@ -42,7 +42,6 @@ TEMP_COLS = [f"temp_{d}c" for d in DEVICES]
 CO2_COLS = [f"co2_{d}c" for d in CO2_DEVICES]
 VALUE_COLS = TEMP_COLS + CO2_COLS
 
-# Dropdown map for Exclusions Tab (column_name in SQL)
 SENSORS = {f"temp_{d}c": f"Temp - Dev {d} ({d}C)" for d in DEVICES}
 SENSORS.update({f"co2_{d}c": f"CO2 - Dev {d} ({d}C)" for d in CO2_DEVICES})
 
@@ -357,34 +356,56 @@ def dashboard_tab():
             st.plotly_chart(fig_macro, use_container_width=True)
 
 # ----------------------------------------------------------------------------
-# Tab 2: Enter Data (Paper Datasheet Grid Entry)
+# Tab 2: Enter Data (With Device & Spot-Check Selection Filtering)
 # ----------------------------------------------------------------------------
 def data_entry_tab():
     st.subheader("Paper Datasheet Entry")
-    c1, c2 = st.columns(2)
+    
+    c1, c2, c3 = st.columns(3)
     s_date = c1.date_input("Sample Date", value=now_local_date(), key="entry_date")
     s_time = c2.time_input("Sample Time", value=time(9, 0), key="entry_time")
+    
+    entry_mode = c3.selectbox(
+        "Entry Scope",
+        [
+            "Spot Check (C Aquaria Only - 8 total)",
+            "Microplastics (Devices 1-4 - 40 total)",
+            "Macroplastics (Devices 5-8 - 40 total)",
+            "All Aquaria (Devices 1-8 - 80 total)",
+        ]
+    )
 
     s_date_str = str(s_date)
     s_time_str = s_time.strftime("%H:%M:%S")
 
+    # Determine target Aquaria IDs based on user scope
+    if "Spot Check" in entry_mode:
+        target_ids = [f"{d}C" for d in DEVICES]
+    elif "Microplastics" in entry_mode:
+        target_ids = [f"{d}{p}" for d in range(1, 5) for p in POSITIONS]
+    elif "Macroplastics" in entry_mode:
+        target_ids = [f"{d}{p}" for d in range(5, 9) for p in POSITIONS]
+    else:
+        target_ids = ALL_IDS
+
     existing_df = load_sheet(s_date_str)
     
-    # Grid Template Matrix
-    grid = pd.DataFrame(index=ALL_IDS, columns=MANUAL_PARAMS)
+    # Construct Grid Matrix filtered by target scope
+    grid = pd.DataFrame(index=target_ids, columns=MANUAL_PARAMS)
     if not existing_df.empty:
         for _, r in existing_df.iterrows():
             if r["aquarium_id"] in grid.index and r["parameter"] in grid.columns:
                 grid.loc[r["aquarium_id"], r["parameter"]] = r["value"]
 
-    st.write("Enter values directly into the table below (leave empty for unmeasured parameters):")
-    edited_df = st.data_editor(grid, height=500, use_container_width=True)
+    st.write(f"Enter values directly into the table below ({len(target_ids)} aquaria shown):")
+    edited_df = st.data_editor(grid, height=450, use_container_width=True)
 
-    b1, b2 = st.columns([1, 4])
-    if b1.button("Save Measurements", type="primary"):
+    if st.button("Save Measurements", type="primary"):
         try:
-            # Delete existing records for this date first to avoid duplicate keys
-            delete_rows("measurements", {"sample_date": f"eq.{s_date_str}"})
+            # Delete existing records ONLY for the aquaria currently being saved
+            # This ensures saving spot checks or specific devices won't erase existing data for other aquaria
+            for aq_id in target_ids:
+                delete_rows("measurements", {"sample_date": f"eq.{s_date_str}", "aquarium_id": f"eq.{aq_id}"})
             
             rows_to_insert = []
             for aq_id in edited_df.index:
@@ -404,7 +425,7 @@ def data_entry_tab():
                     insert_row("measurements", r)
                 st.success(f"Successfully saved {len(rows_to_insert)} measurements for {s_date_str}!")
             else:
-                st.info("No data points entered.")
+                st.info("No data points entered to save.")
             clear_manual_caches()
         except Exception as e:
             st.error(f"Error saving data: {e}")
@@ -454,7 +475,7 @@ def manual_tab():
         st.plotly_chart(render_manual_exp(df, "Macroplastic Experiment (Dev 5-8)", [5, 6, 7, 8]), use_container_width=True)
 
 # ----------------------------------------------------------------------------
-# Tab 4: Sensor Exclusions (Exact Match for SQL Schema)
+# Tab 4: Sensor Exclusions
 # ----------------------------------------------------------------------------
 def exclusions_tab():
     st.subheader("Sensor Data Exclusions")
@@ -486,7 +507,6 @@ def exclusions_tab():
                 start_dt = local_to_utc(datetime.combine(start_d, start_t))
                 end_dt = local_to_utc(datetime.combine(end_d, end_t))
                 
-                # Payload matches SQL schema: column_name, start_ts, end_ts, reason
                 payload = {
                     "column_name": col_name,
                     "start_ts": start_dt.isoformat(),
