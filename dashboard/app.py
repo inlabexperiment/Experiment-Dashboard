@@ -484,10 +484,12 @@ def exclusions_tab():
             try:
                 start_dt = datetime.combine(start_d, start_t)
                 end_dt = datetime.combine(end_d, end_t)
+                
+                # Match Supabase schema column names (start_ts / end_ts)
                 insert_row("exclusions", {
                     "sensor": sensor_key,
-                    "start_time": start_dt.isoformat(),
-                    "end_time": end_dt.isoformat(),
+                    "start_ts": start_dt.isoformat(),
+                    "end_ts": end_dt.isoformat(),
                     "reason": reason,
                 })
                 st.success("Exclusion rule added!")
@@ -501,7 +503,6 @@ def exclusions_tab():
         st.dataframe(ex_df, use_container_width=True)
     else:
         st.info("No sensor exclusions configured.")
-
 # ----------------------------------------------------------------------------
 # Main Navigation
 # ----------------------------------------------------------------------------
