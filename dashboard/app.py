@@ -226,7 +226,7 @@ def load_manual(start_d, end_d, parameter=None):
     if parameter: q.append(("parameter", f"eq.{parameter}"))
     df = pd.DataFrame(select_all("measurements", q))
     if df.empty:
-        return pd.DataFrame(columns=["sample_date", "sample_time", "aquarium_id", "parameter", "value", "when", "material", "treatment"])
+        return pd.DataFrame(columns=["sample_date", "sample_time", "aquarium_id", "parameter", "value", "when", "material", "treatment", "device"])
     df["sample_date"] = pd.to_datetime(df["sample_date"])
     df["when"] = df["sample_date"] + pd.to_timedelta(df["sample_time"].fillna("12:00:00"))
     
@@ -248,20 +248,17 @@ def clear_manual_caches():
     load_sheet.clear()
 
 # ----------------------------------------------------------------------------
-# Figure Builder
+# Figure Builder (Full-Width Rectangular Format)
 # ----------------------------------------------------------------------------
 def build_experiment_figure(df, prefix, devices, x_range, gap, ytitle, exp_title, overlay_param, manual_df):
     fig = go.Figure()
     indexed = df.set_index("ts") if not df.empty else pd.DataFrame()
     shown_devices = []
     
-    # ------------------------------------------------------------------------
     # 1. Continuous Traces
-    # ------------------------------------------------------------------------
     for d in devices:
         col = f"{prefix}_{d}c"
-        if indexed.empty or col not in indexed.columns: 
-            continue
+        if indexed.empty or col not in indexed.columns: continue
         shown_devices.append(d)
         s = with_gaps(indexed[col], gap)
         meta = DEVICE_METADATA.get(d, {})
@@ -272,21 +269,16 @@ def build_experiment_figure(df, prefix, devices, x_range, gap, ytitle, exp_title
             x=s.index, y=s.values, mode="lines",
             name=f"Dev {d} ({treatment})", 
             legendgroup=f"Dev{d}",
-            line=dict(color=color, width=1.8), 
-            connectgaps=False,
+            line=dict(color=color, width=1.8), connectgaps=False,
             hovertemplate=f"<b>Device {d}C Continuous</b><br>Treatment: {treatment}<br>Time: %{{x}}<br>{ytitle}: %{{y:.2f}}<extra></extra>"
         ))
 
-    # ------------------------------------------------------------------------
     # 2. Manual Overlays (All 40 Aquaria)
-    # ------------------------------------------------------------------------
     same_axis = same_quantity(prefix, overlay_param)
     if overlay_param and manual_df is not None and not manual_df.empty:
-        # Filter manual points for devices active in this figure panel
         sub_manual = manual_df[manual_df["device"].isin(devices)].copy()
         
         if not sub_manual.empty:
-            # Track added legend entries so we only display 1 legend item per Material shape
             materials_in_legend = set()
 
             for _, row in sub_manual.iterrows():
@@ -297,7 +289,6 @@ def build_experiment_figure(df, prefix, devices, x_range, gap, ytitle, exp_title
                 shape = MATERIAL_SHAPES.get(mat, "circle")
                 dev_color = DEVICE_METADATA.get(dev, {}).get("color", "#1f77b4")
 
-                # Show legend item once per material category
                 show_leg = mat not in materials_in_legend
                 if show_leg:
                     materials_in_legend.add(mat)
@@ -323,23 +314,21 @@ def build_experiment_figure(df, prefix, devices, x_range, gap, ytitle, exp_title
                     )
                 ))
 
-    # ------------------------------------------------------------------------
-    # 3. Layout Formatting
-    # ------------------------------------------------------------------------
     layout = dict(
         title=dict(text=exp_title, font=dict(size=16)),
-        height=450, 
+        height=420, 
         margin=dict(l=10, r=10, t=40, b=10), 
         hovermode="closest",
         yaxis=dict(title=ytitle), 
         xaxis=dict(range=x_range),
-        legend=dict(orientation="h", y=-0.25, font=dict(size=10)),
+        legend=dict(orientation="h", y=-0.2),
     )
     if overlay_param and not same_axis:
         layout["yaxis2"] = dict(title=overlay_param, overlaying="y", side="right", showgrid=False)
         
     fig.update_layout(**layout)
     return fig
+
 # ----------------------------------------------------------------------------
 # Sidebar
 # ----------------------------------------------------------------------------
@@ -359,7 +348,7 @@ if st.sidebar.button("Refresh Data", use_container_width=True):
     st.rerun()
 
 # ----------------------------------------------------------------------------
-# Tab 1: Dashboard
+# Tab 1: Dashboard (Sectioned Full-Width Layout)
 # ----------------------------------------------------------------------------
 def dashboard_tab():
     s_utc = local_to_utc(datetime.combine(start_d, time(0, 0)))
@@ -376,26 +365,52 @@ def dashboard_tab():
     x_range = [s_utc.tz_convert(DISPLAY_TZ).tz_localize(None), e_utc.tz_convert(DISPLAY_TZ).tz_localize(None)]
     gap = pd.Timedelta(seconds=max(15 * 60, 5 * bucket))
 
-    st.subheader("Continuous Sensor Data")
-    
-    for param_name, prefix, ytitle in [("Temperature", "temp", "Temperature (C)"), ("CO2", "co2", "CO2 (ppm)")]:
-        st.markdown(f"### {param_name}")
-        overlay = st.selectbox(f"Overlay manual measurements on {param_name}", ["None"] + MANUAL_PARAMS, key=f"ov_{prefix}")
-        overlay_param = None if overlay == "None" else overlay
-        manual_df = load_manual(str(start_d), str(end_d), overlay_param) if overlay_param else None
+    # Controls
+    st.subheader("Continuous Sensor & Manual Measurement Dashboard")
+    c1, c2 = st.columns(2)
+    with c1:
+        ov_temp = st.selectbox("Overlay manual measurements on Temperature", ["None"] + MANUAL_PARAMS, key="ov_temp")
+    with c2:
+        ov_co2 = st.selectbox("Overlay manual measurements on CO2", ["None"] + MANUAL_PARAMS, key="ov_co2")
 
-        col1, col2 = st.columns(2)
-        with col1:
-            mp_devs = [1, 2, 3, 4] if prefix == "temp" else [2, 4]
-            fig_mp = build_experiment_figure(df, prefix, mp_devs, x_range, gap, ytitle, "Microplastics (Devices 1-4)", overlay_param, manual_df)
-            st.plotly_chart(fig_mp, use_container_width=True)
-        with col2:
-            macro_devs = [5, 6, 7, 8] if prefix == "temp" else [5, 7]
-            fig_macro = build_experiment_figure(df, prefix, macro_devs, x_range, gap, ytitle, "Macroplastics (Devices 5-8)", overlay_param, manual_df)
-            st.plotly_chart(fig_macro, use_container_width=True)
+    ov_temp_param = None if ov_temp == "None" else ov_temp
+    ov_co2_param = None if ov_co2 == "None" else ov_co2
+
+    manual_temp_df = load_manual(str(start_d), str(end_d), ov_temp_param) if ov_temp_param else None
+    manual_co2_df = load_manual(str(start_d), str(end_d), ov_co2_param) if ov_co2_param else None
+
+    # SECTION 1: MACROPLASTICS (Devices 5-8)
+    st.markdown("## 1. Macroplastics Experiment (Devices 5–8)")
+    fig_macro_temp = build_experiment_figure(
+        df, "temp", [5, 6, 7, 8], x_range, gap, "Temperature (C)", 
+        "Macroplastics - Temperature (Devices 5–8)", ov_temp_param, manual_temp_df
+    )
+    st.plotly_chart(fig_macro_temp, use_container_width=True)
+
+    fig_macro_co2 = build_experiment_figure(
+        df, "co2", [5, 7], x_range, gap, "CO2 (ppm)", 
+        "Macroplastics - CO2 (Devices 5 & 7)", ov_co2_param, manual_co2_df
+    )
+    st.plotly_chart(fig_macro_co2, use_container_width=True)
+
+    st.markdown("---")
+
+    # SECTION 2: MICROPLASTICS (Devices 1-4)
+    st.markdown("## 2. Microplastics Experiment (Devices 1–4)")
+    fig_mp_temp = build_experiment_figure(
+        df, "temp", [1, 2, 3, 4], x_range, gap, "Temperature (C)", 
+        "Microplastics - Temperature (Devices 1–4)", ov_temp_param, manual_temp_df
+    )
+    st.plotly_chart(fig_mp_temp, use_container_width=True)
+
+    fig_mp_co2 = build_experiment_figure(
+        df, "co2", [2, 4], x_range, gap, "CO2 (ppm)", 
+        "Microplastics - CO2 (Devices 2 & 4)", ov_co2_param, manual_co2_df
+    )
+    st.plotly_chart(fig_mp_co2, use_container_width=True)
 
 # ----------------------------------------------------------------------------
-# Tab 2: Enter Data (Per-Aquarium Sample Time Column Enabled)
+# Tab 2: Enter Data
 # ----------------------------------------------------------------------------
 def data_entry_tab():
     st.subheader("Paper Datasheet Entry")
@@ -417,7 +432,6 @@ def data_entry_tab():
     s_date_str = str(s_date)
     default_time_str = default_time.strftime("%H:%M:%S")
 
-    # Determine target Aquaria IDs
     if "Spot Check" in entry_mode:
         target_ids = [f"{d}C" for d in DEVICES]
     elif "Microplastics" in entry_mode:
@@ -429,7 +443,6 @@ def data_entry_tab():
 
     existing_df = load_sheet(s_date_str)
     
-    # Construct Grid Matrix with 'Sample Time' as column 1
     grid_cols = ["Sample Time"] + MANUAL_PARAMS
     grid = pd.DataFrame(index=target_ids, columns=grid_cols)
     grid["Sample Time"] = default_time_str
@@ -438,11 +451,8 @@ def data_entry_tab():
         for _, r in existing_df.iterrows():
             aq_id = r["aquarium_id"]
             if aq_id in grid.index:
-                # Set existing sample time if available
                 if pd.notna(r.get("sample_time")):
                     grid.loc[aq_id, "Sample Time"] = str(r["sample_time"])
-                
-                # Set parameter value
                 if r["parameter"] in grid.columns:
                     grid.loc[aq_id, r["parameter"]] = r["value"]
 
@@ -451,7 +461,6 @@ def data_entry_tab():
 
     if st.button("Save Measurements", type="primary"):
         try:
-            # Delete existing records for target scope aquaria on this date
             for aq_id in target_ids:
                 delete_rows("measurements", {"sample_date": f"eq.{s_date_str}", "aquarium_id": f"eq.{aq_id}"})
             
@@ -459,12 +468,11 @@ def data_entry_tab():
             for aq_id in edited_df.index:
                 row_time = edited_df.loc[aq_id, "Sample Time"]
                 
-                # Standardize sample time string format
                 if pd.isna(row_time) or str(row_time).strip() == "":
                     row_time_str = default_time_str
                 else:
                     row_time_str = str(row_time).strip()
-                    if len(row_time_str) == 5: # HH:MM format
+                    if len(row_time_str) == 5:
                         row_time_str += ":00"
 
                 for param_name in MANUAL_PARAMS:
@@ -504,8 +512,7 @@ def manual_tab():
         return
 
     st.markdown("---")
-    col1, col2 = st.columns(2)
-
+    
     def render_manual_exp(df_sub, title, devices):
         fig = go.Figure()
         sub = df_sub[df_sub["device"].isin(devices)]
@@ -527,10 +534,8 @@ def manual_tab():
         fig.update_layout(title=title, height=450, yaxis_title=param, legend=dict(orientation="h", y=-0.3))
         return fig
 
-    with col1:
-        st.plotly_chart(render_manual_exp(df, "Microplastic Experiment (Dev 1-4)", [1, 2, 3, 4]), use_container_width=True)
-    with col2:
-        st.plotly_chart(render_manual_exp(df, "Macroplastic Experiment (Dev 5-8)", [5, 6, 7, 8]), use_container_width=True)
+    st.plotly_chart(render_manual_exp(df, "Macroplastic Experiment (Dev 5-8)", [5, 6, 7, 8]), use_container_width=True)
+    st.plotly_chart(render_manual_exp(df, "Microplastic Experiment (Dev 1-4)", [1, 2, 3, 4]), use_container_width=True)
 
 # ----------------------------------------------------------------------------
 # Tab 4: Sensor Exclusions
