@@ -44,21 +44,24 @@ VALUE_COLS = TEMP_COLS + CO2_COLS
 SENSORS = {f"temp_{d}c": f"Temp - Dev {d} ({d}C)" for d in DEVICES}
 SENSORS.update({f"co2_{d}c": f"CO2 - Dev {d} ({d}C)" for d in CO2_DEVICES})
 
-# Experiment Treatments & Colors
-DEVICE_METADATA = {
-    # Microplastics Experiment
-    1: {"experiment": "Microplastic", "treatment": "High Temp MP", "color": "#E63946"},
-    2: {"experiment": "Microplastic", "treatment": "High Temp MP", "color": "#F4A261"},
-    3: {"experiment": "Microplastic", "treatment": "Ambient MP", "color": "#1D3557"},
-    4: {"experiment": "Microplastic", "treatment": "Ambient MP", "color": "#457B9D"},
-    # Macroplastics Experiment
-    5: {"experiment": "Macroplastic", "treatment": "High Temp + CO2 Macro", "color": "#D62728"},
-    6: {"experiment": "Macroplastic", "treatment": "High Temp + CO2 Macro", "color": "#E377C2"},
-    7: {"experiment": "Macroplastic", "treatment": "Ambient Macro", "color": "#2CA02C"},
-    8: {"experiment": "Macroplastic", "treatment": "Ambient Macro", "color": "#9467BD"},
+# Experiment Treatments & Colors (Paired by Treatment)
+TREATMENT_METADATA = {
+    # Microplastics
+    "High Temp MP": {"color": "#E63946", "devices": [1, 2]},
+    "Ambient MP": {"color": "#1D3557", "devices": [3, 4]},
+    # Macroplastics
+    "High Temp + CO2 Macro": {"color": "#D62728", "devices": [5, 6]},
+    "Ambient Macro": {"color": "#2CA02C", "devices": [7, 8]},
 }
 
-# Material Marker Shapes mapped to updated metadata content names
+DEVICE_TREATMENT_MAP = {
+    1: "High Temp MP", 2: "High Temp MP",
+    3: "Ambient MP", 4: "Ambient MP",
+    5: "High Temp + CO2 Macro", 6: "High Temp + CO2 Macro",
+    7: "Ambient Macro", 8: "Ambient Macro"
+}
+
+# Material Marker Shapes mapped directly to metadata Contents
 MATERIAL_SHAPES = {
     "PS": "circle",
     "Water": "circle-open",
@@ -87,7 +90,7 @@ def load_aquaria_metadata(csv_path="metadata.csv"):
                 dev = int(dev_match.group()) if dev_match else 1
                 content = str(r["Contents"]).strip()
                 meta[aq_id] = {
-                    "treatment": r.get("Device Treatment", DEVICE_METADATA.get(dev, {}).get("treatment", "N/A")),
+                    "treatment": DEVICE_TREATMENT_MAP.get(dev, "N/A"),
                     "material": content,
                     "device": dev,
                     "experiment": "Microplastic" if dev <= 4 else "Macroplastic",
@@ -102,7 +105,7 @@ def load_aquaria_metadata(csv_path="metadata.csv"):
             pos = aq_id[-1]
             content = "Monitoring" if pos == "C" else ("Water" if pos in "AB" else "Mixed")
             meta[aq_id] = {
-                "treatment": DEVICE_METADATA.get(dev, {}).get("treatment", "N/A"),
+                "treatment": DEVICE_TREATMENT_MAP.get(dev, "N/A"),
                 "material": content,
                 "device": dev,
                 "experiment": "Microplastic" if dev <= 4 else "Macroplastic",
@@ -159,14 +162,6 @@ def select_all(table, params, page=1000):
         if len(chunk) < page: return rows
         offset += page
 
-def insert_row(table, row):
-    r = requests.post(f"{SUPABASE_URL}/rest/v1/{table}", headers=_headers({"Content-Type": "application/json", "Prefer": "return=minimal"}), json=row, timeout=60)
-    _check(r)
-
-def delete_rows(table, params):
-    r = requests.delete(f"{SUPABASE_URL}/rest/v1/{table}", headers=_headers(), params=params, timeout=60)
-    _check(r)
-
 # ----------------------------------------------------------------------------
 # Time & Plotting Helpers
 # ----------------------------------------------------------------------------
@@ -188,7 +183,7 @@ def same_quantity(prefix, param):
     return bool(param) and param.lower().startswith("temp" if prefix == "temp" else "co2")
 
 # ----------------------------------------------------------------------------
-# Cached Data Loaders
+# Data Loaders
 # ----------------------------------------------------------------------------
 @st.cache_data(ttl=300, show_spinner=False)
 def load_continuous(start_iso, end_iso, bucket, tmin, tmax, cmin, cmax):
@@ -219,74 +214,60 @@ def load_manual(start_d, end_d, parameter=None):
     df["aquarium_id"] = df["aquarium_id"].astype(str).str.strip().str.upper()
     df["device"] = df["aquarium_id"].str.extract(r"(\d+)").astype(int)
     
-    # Exact metadata lookup
+    # Metadata lookup
     df["material"] = df["aquarium_id"].map(lambda x: AQUARIA_META.get(x, {}).get("material", "Unknown"))
     df["treatment"] = df["aquarium_id"].map(lambda x: AQUARIA_META.get(x, {}).get("treatment", "N/A"))
     
     return df
 
-@st.cache_data(ttl=600, show_spinner=False)
-def load_sheet(sample_date_str):
-    q = [("select", "aquarium_id,parameter,value,sample_time"), ("sample_date", f"eq.{sample_date_str}")]
-    df = pd.DataFrame(select_all("measurements", q))
-    return df if not df.empty else pd.DataFrame(columns=["aquarium_id", "parameter", "value", "sample_time"])
-
-def clear_manual_caches():
-    load_manual.clear()
-    load_sheet.clear()
-
 # ----------------------------------------------------------------------------
-# Figure Builder (Averaged Manual Data with Std Dev)
+# Figure Builder (Treatment Group Averaged Manual Overlay)
 # ----------------------------------------------------------------------------
 def build_experiment_figure(df, prefix, devices, x_range, gap, ytitle, exp_title, overlay_param, manual_df):
     fig = go.Figure()
     indexed = df.set_index("ts") if not df.empty else pd.DataFrame()
     
-    # 1. Continuous Sensor Traces
+    # 1. Continuous Sensor Traces (Per Device Line)
     for d in devices:
         col = f"{prefix}_{d}c"
         if indexed.empty or col not in indexed.columns: continue
         s = with_gaps(indexed[col], gap)
-        meta = DEVICE_METADATA.get(d, {})
-        color = meta.get("color", "#1f77b4")
-        treatment = meta.get("treatment", "")
+        treatment = DEVICE_TREATMENT_MAP.get(d, "")
+        color = TREATMENT_METADATA.get(treatment, {}).get("color", "#1f77b4")
 
         fig.add_trace(go.Scatter(
             x=s.index, y=s.values, mode="lines",
             name=f"Dev {d} ({treatment})", 
-            legendgroup=f"Dev{d}",
+            legendgroup=f"{treatment}",
             line=dict(color=color, width=1.8), connectgaps=False,
             hovertemplate=f"<b>Device {d} Continuous</b><br>Treatment: {treatment}<br>Time: %{{x}}<br>{ytitle}: %{{y:.2f}}<extra></extra>"
         ))
 
-    # 2. Manual Data Overlays (Aggregated Mean ± Std Dev per Device + Material per Day)
+    # 2. Manual Data Overlays (Aggregated by Treatment + Material + Date)
     same_axis = same_quantity(prefix, overlay_param)
     if overlay_param and manual_df is not None and not manual_df.empty:
         sub_manual = manual_df[manual_df["device"].isin(devices)].copy()
         
         if not sub_manual.empty:
-            # Group by Device, Material, and Sample Date to calculate daily mean and std dev
-            grouped = sub_manual.groupby(["device", "material", "sample_date"]).agg(
+            # Group by Treatment, Material/Content, and Sample Date
+            grouped = sub_manual.groupby(["treatment", "material", "sample_date"]).agg(
                 mean_val=("value", "mean"),
                 std_val=("value", "std"),
                 count_val=("value", "count"),
-                avg_when=("when", "mean"),
-                treatment=("treatment", "first")
+                avg_when=("when", "mean")
             ).reset_index()
 
-            # Fill NaN std (single observations) with 0.0
             grouped["std_val"] = grouped["std_val"].fillna(0.0)
 
             seen_legend_keys = set()
 
             for _, row in grouped.iterrows():
-                dev = int(row["device"])
-                mat = row["material"]
                 treatment = row["treatment"]
+                mat = row["material"]
                 shape = MATERIAL_SHAPES.get(mat, "circle")
-                dev_color = DEVICE_METADATA.get(dev, {}).get("color", "#1f77b4")
+                treat_color = TREATMENT_METADATA.get(treatment, {}).get("color", "#1f77b4")
 
-                leg_key = (dev, mat)
+                leg_key = (treatment, mat)
                 show_leg = leg_key not in seen_legend_keys
                 if show_leg:
                     seen_legend_keys.add(leg_key)
@@ -303,22 +284,21 @@ def build_experiment_figure(df, prefix, devices, x_range, gap, ytitle, exp_title
                         visible=True if count > 1 else False,
                         thickness=1.5,
                         width=4,
-                        color=dev_color
+                        color=treat_color
                     ),
                     mode="markers", 
                     yaxis="y" if same_axis else "y2",
-                    name=f"Dev {dev} Manual ({mat})",
-                    legendgroup=f"Dev{dev}",
+                    name=f"{treatment} ({mat})",
+                    legendgroup=f"{treatment}",
                     showlegend=show_leg,
                     marker=dict(
                         symbol=shape, 
                         size=9, 
-                        color=dev_color, 
+                        color=treat_color, 
                         line=dict(color="black", width=1)
                     ),
                     hovertemplate=(
-                        f"<b>Device {dev} - {mat} (Daily Avg)</b><br>"
-                        f"Treatment: {treatment}<br>"
+                        f"<b>{treatment} - {mat}</b><br>"
                         f"Date: {row['sample_date']}<br>"
                         f"{overlay_param}: %{{y:.2f}}{std_text} (n={count})<extra></extra>"
                     )
@@ -340,7 +320,7 @@ def build_experiment_figure(df, prefix, devices, x_range, gap, ytitle, exp_title
     return fig
 
 # ----------------------------------------------------------------------------
-# Dashboard Interface
+# Dashboard Tab
 # ----------------------------------------------------------------------------
 st.sidebar.title("Aquarium Monitoring")
 start_d = st.sidebar.date_input("Start date", value=now_local_date() - timedelta(days=7))
@@ -415,13 +395,4 @@ def dashboard_tab():
     )
     st.plotly_chart(fig_mp_co2, use_container_width=True)
 
-t1, t2, t3, t4 = st.tabs(["Dashboard", "Enter data", "Manual data", "Sensor exclusions"])
-with t1: dashboard_tab()
-# ----------------------------------------------------------------------------
-# Main Navigation
-# ----------------------------------------------------------------------------
-t1, t2, t3, t4 = st.tabs(["Dashboard", "Enter data", "Manual data", "Sensor exclusions"])
-with t1: dashboard_tab()
-with t2: data_entry_tab()
-with t3: manual_tab()
-with t4: exclusions_tab()
+dashboard_tab()
