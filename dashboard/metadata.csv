@@ -1,81 +1,81 @@
-﻿Aquaria ID,Device Treatment,Contents
-1A,High Temperature,PS Bead R1
-1B,High Temperature,Water R1
-1C,High Temperature,Monitoring R1
-1D,High Temperature,PET Fiber R1
-1E,High Temperature,Water R2
-1F,High Temperature,Mixed MPs R1
-1G,High Temperature,PET Fiber R2
-1H,High Temperature,PE Fragment R1
-1I,High Temperature,Nonplastic (Glass Beads) R1
-1J,High Temperature,PS Bead R2
-2A,High Temperature,PE Fragment R2
-2B,High Temperature,PS Bead R3
-2C,High Temperature,Monitoring R2
-2D,High Temperature,Mixed MPs R2
-2E,High Temperature,Nonplastic (Glass Beads) R2
-2F,High Temperature,PET Fiber R3
-2G,High Temperature,Water R3
-2H,High Temperature,Mixed MPs R3
-2I,High Temperature,PE Fragment R3
-2J,High Temperature,Nonplastic (Glass Beads) R3
-3A,Ambient,PEt Fiber R1
-3B,Ambient,Mixed R1
-3C,Ambient,Monitoring R1
-3D,Ambient,Nonplastic R1
-3E,Ambient,PE Fragment R1
-3F,Ambient,Water R1
-3G,Ambient,PS Bead R1
-3H,Ambient,Nonplastic R2
-3I,Ambient,PET Fiber R2
-3J,Ambient,Mixed R2
-4A,Ambient,PS Bead R2
-4B,Ambient,PE Fragment R2
-4C,Ambient,Monitoring R2
-4D,Ambient,Water R2
-4E,Ambient,PE Fragment R3
-4F,Ambient,Water R3
-4G,Ambient,Mixed R3
-4H,Ambient,PS Bead R3
-4I,Ambient,Nonplastic R3
-4J,Ambient,PET Fiber R3
-5A,CO2 + High Temperature,PP R1
-5B,CO2 + High Temperature,Water R1
-5C,CO2 + High Temperature,Monitoring R1
-5D,CO2 + High Temperature,CA R1
-5E,CO2 + High Temperature,Mixed R1
-5F,CO2 + High Temperature,PP R2
-5G,CO2 + High Temperature,Wood R1
-5H,CO2 + High Temperature,CA R2
-5I,CO2 + High Temperature,Water R2
-5J,CO2 + High Temperature,PS R1
-6A,CO2 + High Temperature,PS R2
-6B,CO2 + High Temperature,PP R3
-6C,CO2 + High Temperature,Monitoring R2
-6D,CO2 + High Temperature,Water R3
-6E,CO2 + High Temperature,CA R3
-6F,CO2 + High Temperature,Mixed R2
-6G,CO2 + High Temperature,Wood R2
-6H,CO2 + High Temperature,PS R3
-6I,CO2 + High Temperature,Wood R3
-6J,CO2 + High Temperature,Mixed R3
-7A,Ambient,Wood R1
-7B,Ambient,CA R1
-7C,Ambient,Monitoring R1
-7D,Ambient,Mixed R1
-7E,Ambient,PS R1
-7F,Ambient,Wood R2
-7G,Ambient,CA R2
-7H,Ambient,PP R2
-7I,Ambient,Mixed R2
-7J,Ambient,Water R1
-8A,Ambient,CA R3
-8B,Ambient,Water R2
-8C,Ambient,Monitoring R2
-8D,Ambient,PS R2
-8E,Ambient,Mixed R3
-8F,Ambient,PP R2
-8G,Ambient,Wood R3
-8H,Ambient,PS R3
-8I,Ambient,Water R3
-8J,Ambient,PP R3
+﻿Aquaria ID,Device Treatment,Contents,Replicate
+1A,High Temperature,PS,PS Bead R1
+1B,High Temperature,Water,Water R1
+1C,High Temperature,Monitoring,Monitoring R1
+1D,High Temperature,PET,PET Fiber R1
+1E,High Temperature,Water,Water R2
+1F,High Temperature,Mixed MP,Mixed MPs R1
+1G,High Temperature,PET,PET Fiber R2
+1H,High Temperature,PE,PE Fragment R1
+1I,High Temperature,Glass,Nonplastic (Glass Beads) R1
+1J,High Temperature,PS,PS Bead R2
+2A,High Temperature,PE,PE Fragment R2
+2B,High Temperature,PS,PS Bead R3
+2C,High Temperature,Monitoring,Monitoring R2
+2D,High Temperature,Mixed MP,Mixed MPs R2
+2E,High Temperature,Glass,Nonplastic (Glass Beads) R2
+2F,High Temperature,PET,PET Fiber R3
+2G,High Temperature,Water,Water R3
+2H,High Temperature,Mixed MP,Mixed MPs R3
+2I,High Temperature,PE,PE Fragment R3
+2J,High Temperature,Glass,Nonplastic (Glass Beads) R3
+3A,Ambient,PET,PEt Fiber R1
+3B,Ambient,Mixed MP,Mixed R1
+3C,Ambient,Monitoring,Monitoring R1
+3D,Ambient,Glass,Nonplastic R1
+3E,Ambient,PE,PE Fragment R1
+3F,Ambient,Water,Water R1
+3G,Ambient,PS,PS Bead R1
+3H,Ambient,Glass,Nonplastic R2
+3I,Ambient,PET,PET Fiber R2
+3J,Ambient,Mixed MP,Mixed R2
+4A,Ambient,PS,PS Bead R2
+4B,Ambient,PE,PE Fragment R2
+4C,Ambient,Monitoring,Monitoring R2
+4D,Ambient,Water,Water R2
+4E,Ambient,PE,PE Fragment R3
+4F,Ambient,Water,Water R3
+4G,Ambient,Mixed MP,Mixed R3
+4H,Ambient,PS,PS Bead R3
+4I,Ambient,Glass,Nonplastic R3
+4J,Ambient,PET,PET Fiber R3
+5A,CO2 + High Temperature,PP,PP R1
+5B,CO2 + High Temperature,Water,Water R1
+5C,CO2 + High Temperature,Monitoring,Monitoring R1
+5D,CO2 + High Temperature,CA,CA R1
+5E,CO2 + High Temperature,Mixed,Mixed R1
+5F,CO2 + High Temperature,PP,PP R2
+5G,CO2 + High Temperature,Wood,Wood R1
+5H,CO2 + High Temperature,CA,CA R2
+5I,CO2 + High Temperature,Water,Water R2
+5J,CO2 + High Temperature,PS,PS R1
+6A,CO2 + High Temperature,PS,PS R2
+6B,CO2 + High Temperature,PP,PP R3
+6C,CO2 + High Temperature,Monitoring,Monitoring R2
+6D,CO2 + High Temperature,Water,Water R3
+6E,CO2 + High Temperature,CA,CA R3
+6F,CO2 + High Temperature,Mixed,Mixed R2
+6G,CO2 + High Temperature,Wood,Wood R2
+6H,CO2 + High Temperature,PS,PS R3
+6I,CO2 + High Temperature,Wood,Wood R3
+6J,CO2 + High Temperature,Mixed,Mixed R3
+7A,Ambient,Wood,Wood R1
+7B,Ambient,CA,CA R1
+7C,Ambient,Monitoring,Monitoring R1
+7D,Ambient,Mixed,Mixed R1
+7E,Ambient,PS,PS R1
+7F,Ambient,Wood,Wood R2
+7G,Ambient,CA,CA R2
+7H,Ambient,PP,PP R2
+7I,Ambient,Mixed,Mixed R2
+7J,Ambient,Water,Water R1
+8A,Ambient,CA,CA R3
+8B,Ambient,Water,Water R2
+8C,Ambient,Monitoring,Monitoring R2
+8D,Ambient,PS,PS R2
+8E,Ambient,Mixed,Mixed R3
+8F,Ambient,PP,PP R2
+8G,Ambient,Wood,Wood R3
+8H,Ambient,PS,PS R3
+8I,Ambient,Water,Water R3
+8J,Ambient,PP,PP R3
