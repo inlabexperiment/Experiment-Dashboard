@@ -81,10 +81,7 @@ MATERIAL_SHAPES = {
 
 @st.cache_data(ttl=3600)
 def load_aquaria_metadata(csv_path="metadata.csv"):
-    """Loads and standardizes metadata for all 80 aquaria."""
-    if not os.path.exists(csv_path):
-        return {}
-    df = pd.read_csv(csv_path)
+    """Loads metadata for all 80 aquaria with automatic fallback."""
     meta = {}
     
     def parse_mat(val, dev):
@@ -102,18 +99,39 @@ def load_aquaria_metadata(csv_path="metadata.csv"):
         if sl == "ps": return "PS"
         if sl == "ca": return "CA"
         if "mixed" in sl: return "Mixed MPs" if dev <= 4 else "Mixed Macro"
-        return s_clean
+        return s_clean if s_clean else "Water"
 
-    for _, r in df.iterrows():
-        aq_id = str(r["Aquaria ID"]).strip()
-        dev = int(re.search(r"\d+", aq_id).group())
-        meta[aq_id] = {
-            "treatment": r.get("Device Treatment", DEVICE_METADATA.get(dev, {}).get("treatment", "N/A")),
-            "full_content": r.get("Contents", "N/A"),
-            "material": parse_mat(r.get("Contents", ""), dev),
-            "device": dev,
-            "experiment": "Microplastic" if dev <= 4 else "Macroplastic",
-        }
+    if os.path.exists(csv_path):
+        try:
+            df = pd.read_csv(csv_path)
+            for _, r in df.iterrows():
+                aq_id = str(r["Aquaria ID"]).strip()
+                dev_match = re.search(r"\d+", aq_id)
+                dev = int(dev_match.group()) if dev_match else 1
+                meta[aq_id] = {
+                    "treatment": r.get("Device Treatment", DEVICE_METADATA.get(dev, {}).get("treatment", "N/A")),
+                    "full_content": r.get("Contents", "N/A"),
+                    "material": parse_mat(r.get("Contents", ""), dev),
+                    "device": dev,
+                    "experiment": "Microplastic" if dev <= 4 else "Macroplastic",
+                }
+        except Exception:
+            pass
+
+    # Fallback initialization for any missing aquaria IDs
+    for aq_id in ALL_IDS:
+        if aq_id not in meta:
+            dev = int(re.search(r"\d+", aq_id).group())
+            pos = aq_id[-1]
+            mat = "Monitoring" if pos == "C" else ("Water" if pos in "AB" else "Mixed Macro" if dev > 4 else "Mixed MPs")
+            meta[aq_id] = {
+                "treatment": DEVICE_METADATA.get(dev, {}).get("treatment", "N/A"),
+                "full_content": mat,
+                "material": mat,
+                "device": dev,
+                "experiment": "Microplastic" if dev <= 4 else "Macroplastic",
+            }
+            
     return meta
 
 AQUARIA_META = load_aquaria_metadata()
@@ -227,14 +245,18 @@ def load_manual(start_d, end_d, parameter=None):
     df = pd.DataFrame(select_all("measurements", q))
     if df.empty:
         return pd.DataFrame(columns=["sample_date", "sample_time", "aquarium_id", "parameter", "value", "when", "material", "treatment", "device"])
+    
     df["sample_date"] = pd.to_datetime(df["sample_date"])
     df["when"] = df["sample_date"] + pd.to_timedelta(df["sample_time"].fillna("12:00:00"))
     
-    # Attach Metadata
+    # Attach Metadata via string formatting match
+    df["aquarium_id"] = df["aquarium_id"].astype(str).str.strip().str.upper()
     df["device"] = df["aquarium_id"].str.extract(r"(\d+)").astype(int)
+    
     df["material"] = df["aquarium_id"].map(lambda x: AQUARIA_META.get(x, {}).get("material", "Unknown"))
     df["full_content"] = df["aquarium_id"].map(lambda x: AQUARIA_META.get(x, {}).get("full_content", "N/A"))
     df["treatment"] = df["aquarium_id"].map(lambda x: AQUARIA_META.get(x, {}).get("treatment", "N/A"))
+    
     return df
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -248,18 +270,16 @@ def clear_manual_caches():
     load_sheet.clear()
 
 # ----------------------------------------------------------------------------
-# Figure Builder (Full-Width Rectangular Format)
+# Figure Builder (Tied Manual & Continuous Data)
 # ----------------------------------------------------------------------------
 def build_experiment_figure(df, prefix, devices, x_range, gap, ytitle, exp_title, overlay_param, manual_df):
     fig = go.Figure()
     indexed = df.set_index("ts") if not df.empty else pd.DataFrame()
-    shown_devices = []
     
-    # 1. Continuous Traces
+    # 1. Continuous Sensor Traces
     for d in devices:
         col = f"{prefix}_{d}c"
         if indexed.empty or col not in indexed.columns: continue
-        shown_devices.append(d)
         s = with_gaps(indexed[col], gap)
         meta = DEVICE_METADATA.get(d, {})
         color = meta.get("color", "#1f77b4")
@@ -270,36 +290,39 @@ def build_experiment_figure(df, prefix, devices, x_range, gap, ytitle, exp_title
             name=f"Dev {d} ({treatment})", 
             legendgroup=f"Dev{d}",
             line=dict(color=color, width=1.8), connectgaps=False,
-            hovertemplate=f"<b>Device {d}C Continuous</b><br>Treatment: {treatment}<br>Time: %{{x}}<br>{ytitle}: %{{y:.2f}}<extra></extra>"
+            hovertemplate=f"<b>Device {d} Continuous</b><br>Treatment: {treatment}<br>Time: %{{x}}<br>{ytitle}: %{{y:.2f}}<extra></extra>"
         ))
 
-    # 2. Manual Overlays (All 40 Aquaria)
+    # 2. Manual Data Overlays Tied directly to Device Treatment
     same_axis = same_quantity(prefix, overlay_param)
     if overlay_param and manual_df is not None and not manual_df.empty:
         sub_manual = manual_df[manual_df["device"].isin(devices)].copy()
         
         if not sub_manual.empty:
-            materials_in_legend = set()
+            # Group legend by (Device, Material) so each unique shape is represented per device
+            seen_legend_keys = set()
 
             for _, row in sub_manual.iterrows():
                 aq_id = row["aquarium_id"]
                 dev = int(row["device"])
                 mat = row.get("material", "Unknown")
                 full_content = row.get("full_content", "N/A")
+                treatment = row.get("treatment", "N/A")
                 shape = MATERIAL_SHAPES.get(mat, "circle")
                 dev_color = DEVICE_METADATA.get(dev, {}).get("color", "#1f77b4")
 
-                show_leg = mat not in materials_in_legend
+                leg_key = (dev, mat)
+                show_leg = leg_key not in seen_legend_keys
                 if show_leg:
-                    materials_in_legend.add(mat)
+                    seen_legend_keys.add(leg_key)
 
                 fig.add_trace(go.Scatter(
                     x=[row["when"]], 
                     y=[row["value"]], 
                     mode="markers", 
                     yaxis="y" if same_axis else "y2",
-                    name=f"Manual: {mat}",
-                    legendgroup=f"mat_{mat}",
+                    name=f"Dev {dev} Manual ({mat})",
+                    legendgroup=f"Dev{dev}", # Ties toggle visibility directly to Device line
                     showlegend=show_leg,
                     marker=dict(
                         symbol=shape, 
@@ -308,7 +331,9 @@ def build_experiment_figure(df, prefix, devices, x_range, gap, ytitle, exp_title
                         line=dict(color="black", width=1)
                     ),
                     hovertemplate=(
-                        f"<b>Aquarium {aq_id}</b> ({full_content})<br>"
+                        f"<b>Aquarium {aq_id}</b><br>"
+                        f"Treatment: {treatment}<br>"
+                        f"Content: {full_content}<br>"
                         f"Time: %{{x}}<br>"
                         f"{overlay_param}: %{{y:.2f}}<extra></extra>"
                     )
