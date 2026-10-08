@@ -442,4 +442,65 @@ def manual_tab():
                 name=f"{aq} ({full_c})",
                 marker=dict(symbol=shape, size=8, color=color, line=dict(width=1, color="black")),
                 line=dict(color=color, width=1.2),
-                hovertemplate
+                hovertemplate=f"<b>Aquarium {aq}</b><br>Content: {full_c}<br>Date: %{{x|%Y-%m-%d}}<br>{param}: %{{y}}<extra></extra>"
+            ))
+        fig.update_layout(title=title, height=450, yaxis_title=param, legend=dict(orientation="h", y=-0.3))
+        return fig
+
+    with col1:
+        st.plotly_chart(render_manual_exp(df, "Microplastic Experiment (Dev 1-4)", [1, 2, 3, 4]), use_container_width=True)
+    with col2:
+        st.plotly_chart(render_manual_exp(df, "Macroplastic Experiment (Dev 5-8)", [5, 6, 7, 8]), use_container_width=True)
+
+# ----------------------------------------------------------------------------
+# Tab 4: Sensor Exclusions
+# ----------------------------------------------------------------------------
+def exclusions_tab():
+    st.subheader("Sensor Data Exclusions")
+    st.write("Flag time periods where a sensor was malfunctioning or undergoing maintenance.")
+    
+    try:
+        exclusions = select_all("exclusions", [("order", "id.desc")])
+        ex_df = pd.DataFrame(exclusions)
+    except Exception as e:
+        ex_df = pd.DataFrame()
+        st.warning(f"Could not load exclusions table: {e}")
+
+    with st.form("add_exclusion"):
+        st.write("### Add New Exclusion Window")
+        c1, c2 = st.columns(2)
+        sensor_key = c1.selectbox("Sensor", list(SENSORS.keys()), format_func=lambda x: SENSORS[x])
+        reason = c2.text_input("Reason", placeholder="Maintenance, probe error, etc.")
+        
+        c3, c4 = st.columns(2)
+        start_dt = c3.datetime_input("Start Time", value=datetime.now() - timedelta(hours=1))
+        end_dt = c4.datetime_input("End Time", value=datetime.now())
+        
+        if st.form_submit_button("Add Exclusion"):
+            try:
+                insert_row("exclusions", {
+                    "sensor": sensor_key,
+                    "start_time": start_dt.isoformat(),
+                    "end_time": end_dt.isoformat(),
+                    "reason": reason,
+                })
+                st.success("Exclusion rule added!")
+                st.rerun()
+            except Exception as ex:
+                st.error(f"Error saving exclusion: {ex}")
+
+    st.markdown("---")
+    st.write("### Active Exclusion Windows")
+    if not ex_df.empty:
+        st.dataframe(ex_df, use_container_width=True)
+    else:
+        st.info("No sensor exclusions configured.")
+
+# ----------------------------------------------------------------------------
+# Main Navigation
+# ----------------------------------------------------------------------------
+t1, t2, t3, t4 = st.tabs(["Dashboard", "Enter data", "Manual data", "Sensor exclusions"])
+with t1: dashboard_tab()
+with t2: data_entry_tab()
+with t3: manual_tab()
+with t4: exclusions_tab()
