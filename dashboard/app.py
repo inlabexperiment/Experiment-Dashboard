@@ -253,13 +253,16 @@ def clear_manual_caches():
 def build_experiment_figure(df, prefix, devices, x_range, gap, ytitle, exp_title, overlay_param, manual_df):
     fig = go.Figure()
     indexed = df.set_index("ts") if not df.empty else pd.DataFrame()
-    shown = []
+    shown_devices = []
     
-    # Continuous Traces
+    # ------------------------------------------------------------------------
+    # 1. Continuous Traces
+    # ------------------------------------------------------------------------
     for d in devices:
         col = f"{prefix}_{d}c"
-        if indexed.empty or col not in indexed.columns: continue
-        shown.append(d)
+        if indexed.empty or col not in indexed.columns: 
+            continue
+        shown_devices.append(d)
         s = with_gaps(indexed[col], gap)
         meta = DEVICE_METADATA.get(d, {})
         color = meta.get("color", "#1f77b4")
@@ -267,40 +270,76 @@ def build_experiment_figure(df, prefix, devices, x_range, gap, ytitle, exp_title
 
         fig.add_trace(go.Scatter(
             x=s.index, y=s.values, mode="lines",
-            name=f"Dev {d} ({treatment})", legendgroup=f"Dev{d}",
-            line=dict(color=color, width=1.8), connectgaps=False,
-            hovertemplate=f"<b>Device {d}C</b><br>Treatment: {treatment}<br>Time: %{{x}}<br>{ytitle}: %{{y:.2f}}<extra></extra>"
+            name=f"Dev {d} ({treatment})", 
+            legendgroup=f"Dev{d}",
+            line=dict(color=color, width=1.8), 
+            connectgaps=False,
+            hovertemplate=f"<b>Device {d}C Continuous</b><br>Treatment: {treatment}<br>Time: %{{x}}<br>{ytitle}: %{{y:.2f}}<extra></extra>"
         ))
 
-    # Manual Overlays
+    # ------------------------------------------------------------------------
+    # 2. Manual Overlays (All 40 Aquaria)
+    # ------------------------------------------------------------------------
     same_axis = same_quantity(prefix, overlay_param)
     if overlay_param and manual_df is not None and not manual_df.empty:
-        for d in shown:
-            m = manual_df[manual_df["aquarium_id"] == f"{d}C"]
-            if m.empty: continue
-            meta = DEVICE_METADATA.get(d, {})
-            color = meta.get("color", "#1f77b4")
-            mat = AQUARIA_META.get(f"{d}C", {}).get("material", "Monitoring")
-            shape = MATERIAL_SHAPES.get(mat, "circle")
+        # Filter manual points for devices active in this figure panel
+        sub_manual = manual_df[manual_df["device"].isin(devices)].copy()
+        
+        if not sub_manual.empty:
+            # Track added legend entries so we only display 1 legend item per Material shape
+            materials_in_legend = set()
 
-            fig.add_trace(go.Scatter(
-                x=m["when"], y=m["value"], mode="markers", yaxis="y" if same_axis else "y2",
-                name=f"{d}C Manual {overlay_param}", legendgroup=f"Dev{d}",
-                marker=dict(symbol=shape, size=10, color=color, line=dict(color="black", width=1)),
-                hovertemplate=f"<b>Aquarium {d}C</b> ({mat})<br>Time: %{{x}}<br>{overlay_param}: %{{y:.2f}}<extra></extra>"
-            ))
+            for _, row in sub_manual.iterrows():
+                aq_id = row["aquarium_id"]
+                dev = int(row["device"])
+                mat = row.get("material", "Unknown")
+                full_content = row.get("full_content", "N/A")
+                shape = MATERIAL_SHAPES.get(mat, "circle")
+                dev_color = DEVICE_METADATA.get(dev, {}).get("color", "#1f77b4")
 
+                # Show legend item once per material category
+                show_leg = mat not in materials_in_legend
+                if show_leg:
+                    materials_in_legend.add(mat)
+
+                fig.add_trace(go.Scatter(
+                    x=[row["when"]], 
+                    y=[row["value"]], 
+                    mode="markers", 
+                    yaxis="y" if same_axis else "y2",
+                    name=f"Manual: {mat}",
+                    legendgroup=f"mat_{mat}",
+                    showlegend=show_leg,
+                    marker=dict(
+                        symbol=shape, 
+                        size=9, 
+                        color=dev_color, 
+                        line=dict(color="black", width=1)
+                    ),
+                    hovertemplate=(
+                        f"<b>Aquarium {aq_id}</b> ({full_content})<br>"
+                        f"Time: %{{x}}<br>"
+                        f"{overlay_param}: %{{y:.2f}}<extra></extra>"
+                    )
+                ))
+
+    # ------------------------------------------------------------------------
+    # 3. Layout Formatting
+    # ------------------------------------------------------------------------
     layout = dict(
         title=dict(text=exp_title, font=dict(size=16)),
-        height=400, margin=dict(l=10, r=10, t=40, b=10), hovermode="closest",
-        yaxis=dict(title=ytitle), xaxis=dict(range=x_range),
-        legend=dict(orientation="h", y=-0.25),
+        height=450, 
+        margin=dict(l=10, r=10, t=40, b=10), 
+        hovermode="closest",
+        yaxis=dict(title=ytitle), 
+        xaxis=dict(range=x_range),
+        legend=dict(orientation="h", y=-0.25, font=dict(size=10)),
     )
     if overlay_param and not same_axis:
         layout["yaxis2"] = dict(title=overlay_param, overlaying="y", side="right", showgrid=False)
+        
     fig.update_layout(**layout)
     return fig
-
 # ----------------------------------------------------------------------------
 # Sidebar
 # ----------------------------------------------------------------------------
