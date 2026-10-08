@@ -88,21 +88,21 @@ def load_aquaria_metadata(csv_path="metadata.csv"):
     meta = {}
     
     def parse_mat(val, dev):
-    s = str(val).strip()
-    s_clean = re.sub(r"\s+R[123]$", "", s, flags=re.IGNORECASE)
-    sl = s_clean.lower()
-    if "monitoring" in sl: return "Monitoring"
-    if "water" in sl: return "Water"
-    if "glass" in sl or "nonplastic" in sl: return "Nonplastic (Glass)"
-    if "pet" in sl: return "PET Fiber"
-    if "pe fragment" in sl: return "PE Fragment"
-    if "ps bead" in sl: return "PS Bead"
-    if "wood" in sl: return "Wood"
-    if sl == "pp": return "PP"
-    if sl == "ps": return "PS"
-    if sl == "ca": return "CA"
-    if "mixed" in sl: return "Mixed MPs" if dev <= 4 else "Mixed Macro"
-    return s_clean
+        s = str(val).strip()
+        s_clean = re.sub(r"\s+R[123]$", "", s, flags=re.IGNORECASE)
+        sl = s_clean.lower()
+        if "monitoring" in sl: return "Monitoring"
+        if "water" in sl: return "Water"
+        if "glass" in sl or "nonplastic" in sl: return "Nonplastic (Glass)"
+        if "pet" in sl: return "PET Fiber"
+        if "pe fragment" in sl: return "PE Fragment"
+        if "ps bead" in sl: return "PS Bead"
+        if "wood" in sl: return "Wood"
+        if sl == "pp": return "PP"
+        if sl == "ps": return "PS"
+        if sl == "ca": return "CA"
+        if "mixed" in sl: return "Mixed MPs" if dev <= 4 else "Mixed Macro"
+        return s_clean
 
     for _, r in df.iterrows():
         aq_id = str(r["Aquaria ID"]).strip()
@@ -110,7 +110,7 @@ def load_aquaria_metadata(csv_path="metadata.csv"):
         meta[aq_id] = {
             "treatment": r.get("Device Treatment", DEVICE_METADATA.get(dev, {}).get("treatment", "N/A")),
             "full_content": r.get("Contents", "N/A"),
-            "material": parse_mat(r.get("Contents", "")),
+            "material": parse_mat(r.get("Contents", ""), dev),
             "device": dev,
             "experiment": "Microplastic" if dev <= 4 else "Macroplastic",
         }
