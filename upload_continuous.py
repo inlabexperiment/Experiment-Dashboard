@@ -44,8 +44,8 @@ def load_env(path):
 
 load_env(HERE / ".env")
 
-SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
-SERVICE_KEY = os.environ["SUPABASE_SERVICE_KEY"]
+SUPABASE_URL = os.environ["SUPABASE_URL"].strip().rstrip("/")
+SERVICE_KEY = os.environ["SUPABASE_SERVICE_KEY"].strip()
 CSV_PATH = os.environ.get("CSV_PATH")                  # local file mode (LabVIEW PC), OR
 GDRIVE_FILE_ID = os.environ.get("GDRIVE_FILE_ID")      # Google Drive mode (no install on LabVIEW PC)
 SERVICE_ACCOUNT_JSON = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")  # full contents of the JSON key
@@ -63,7 +63,9 @@ CO2_COLS = [f"co2_{d}c" for d in (2, 4, 5, 7)]
 VALUE_COLS = TEMP_COLS + CO2_COLS
 COLUMNS = ["date", "time"] + VALUE_COLS
 
-HEADERS = {"apikey": SERVICE_KEY, "Authorization": f"Bearer {SERVICE_KEY}"}
+HEADERS = {"apikey": SERVICE_KEY}
+if SERVICE_KEY.count(".") == 2:  # legacy JWT-style key (starts with "eyJ"); new sb_secret_ keys aren't JWTs
+    HEADERS["Authorization"] = f"Bearer {SERVICE_KEY}"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -168,6 +170,13 @@ def prepare(df):
     return df[["ts"] + VALUE_COLS]
 
 
+def check(r):
+    """Like raise_for_status, but logs Supabase's explanation first."""
+    if not r.ok:
+        log.error("Supabase said %s: %s", r.status_code, r.text[:500])
+    r.raise_for_status()
+
+
 def latest_ts_in_db():
     r = requests.get(
         f"{SUPABASE_URL}/rest/v1/{TABLE}",
@@ -175,7 +184,7 @@ def latest_ts_in_db():
         params={"select": "ts", "order": "ts.desc", "limit": 1},
         timeout=30,
     )
-    r.raise_for_status()
+    check(r)
     rows = r.json()
     return pd.Timestamp(rows[0]["ts"]) if rows else None
 
@@ -195,7 +204,7 @@ def upload(df):
             data=json.dumps(rows[i:i + BATCH]),
             timeout=120,
         )
-        r.raise_for_status()
+        check(r)
         log.info("uploaded rows %d-%d of %d", i + 1, min(i + BATCH, len(rows)), len(rows))
 
 
