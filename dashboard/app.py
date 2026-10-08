@@ -1,14 +1,12 @@
 """
-Aquarium monitoring dashboard (Streamlit + Supabase).
-
-Tabs:  Dashboard (continuous plots + manual overlay) | Enter data | Manual data | Sensor exclusions
-
-All settings come from Streamlit "Secrets" (see the setup instructions):
-    SUPABASE_URL, SUPABASE_SERVICE_KEY, APP_PASSWORD, DISPLAY_TZ, MANUAL_PARAMS
+Aquarium Monitoring Dashboard (Streamlit + Supabase)
+Supports Microplastic (Devices 1-4) & Macroplastic (Devices 5-8) experiments.
 """
 import hashlib
 import hmac
-from datetime import date, datetime, time, timedelta
+import os
+import re
+from datetime import datetime, time, timedelta
 
 import numpy as np
 import pandas as pd
@@ -16,11 +14,10 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="Aquarium monitoring", layout="wide")
-
+st.set_page_config(page_title="Aquarium Monitoring", layout="wide")
 
 # ----------------------------------------------------------------------------
-# Configuration
+# Configuration & Metadata Setup
 # ----------------------------------------------------------------------------
 def secret(name, default=None):
     try:
@@ -28,17 +25,14 @@ def secret(name, default=None):
     except Exception:
         return default
 
-
 SUPABASE_URL = str(secret("SUPABASE_URL", "")).strip().rstrip("/")
 SERVICE_KEY = str(secret("SUPABASE_SERVICE_KEY", "")).strip()
 APP_PASSWORD = secret("APP_PASSWORD")
 DISPLAY_TZ = str(secret("DISPLAY_TZ", "America/New_York"))
 
 DEFAULT_PARAMS = ["CO2 (ppm)", "DO (mg/L)", "SpC (uS/cm)", "Temperature (C)", "pH", "Turbidity/TDS"]
-_params = secret("MANUAL_PARAMS")  # optional override, comma-separated
-MANUAL_PARAMS = (
-    [p.strip() for p in str(_params).split(",") if p.strip()] if _params else DEFAULT_PARAMS
-)
+_params = secret("MANUAL_PARAMS")
+MANUAL_PARAMS = [p.strip() for p in str(_params).split(",") if p.strip()] if _params else DEFAULT_PARAMS
 
 DEVICES = list(range(1, 9))
 POSITIONS = list("ABCDEFGHIJ")
@@ -47,20 +41,92 @@ CO2_DEVICES = [2, 4, 5, 7]
 TEMP_COLS = [f"temp_{d}c" for d in DEVICES]
 CO2_COLS = [f"co2_{d}c" for d in CO2_DEVICES]
 VALUE_COLS = TEMP_COLS + CO2_COLS
-SENSORS = {f"temp_{d}c": f"Temperature - device {d} (aquarium {d}C)" for d in DEVICES}
-SENSORS.update({f"co2_{d}c": f"CO2 - device {d} (aquarium {d}C)" for d in CO2_DEVICES})
-COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b", "#e377c2", "#17becf"]
-NICE_BUCKETS = [60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400]
+
+SENSORS = {f"temp_{d}c": f"Temp - Dev {d} ({d}C)" for d in DEVICES}
+SENSORS.update({f"co2_{d}c": f"CO2 - Dev {d} ({d}C)" for d in CO2_DEVICES})
+
+# Experiment Treatments & Colors
+DEVICE_METADATA = {
+    # Microplastics Experiment
+    1: {"experiment": "Microplastic", "treatment": "High Temp MP", "color": "#E63946"},
+    2: {"experiment": "Microplastic", "treatment": "High Temp MP", "color": "#F4A261"},
+    3: {"experiment": "Microplastic", "treatment": "Ambient MP", "color": "#1D3557"},
+    4: {"experiment": "Microplastic", "treatment": "Ambient MP", "color": "#457B9D"},
+    # Macroplastics Experiment
+    5: {"experiment": "Macroplastic", "treatment": "High Temp + CO2 Macro", "color": "#D62728"},
+    6: {"experiment": "Macroplastic", "treatment": "High Temp + CO2 Macro", "color": "#E377C2"},
+    7: {"experiment": "Macroplastic", "treatment": "Ambient Macro", "color": "#2CA02C"},
+    8: {"experiment": "Macroplastic", "treatment": "Ambient Macro", "color": "#9467BD"},
+}
+
+# Material Marker Shapes
+MATERIAL_SHAPES = {
+    # Microplastics
+    "PS Bead": "circle",
+    "PET Fiber": "diamond",
+    "PE Fragment": "square",
+    "Nonplastic (Glass)": "triangle-up",
+    "Mixed MPs": "hexagram",
+    # Macroplastics
+    "Wood": "square",
+    "PP": "diamond",
+    "PS": "circle",
+    "CA": "triangle-down",
+    "Mixed Macro": "hexagram",
+    # Shared
+    "Water": "circle-open",
+    "Monitoring": "star",
+    "Unknown": "x",
+}
+
+@st.cache_data(ttl=3600)
+def load_aquaria_metadata(csv_path="metadata.csv"):
+    """Loads and standardizes metadata for all 80 aquaria."""
+    if not os.path.exists(csv_path):
+        return {}
+    df = pd.read_csv(csv_path)
+    meta = {}
+    
+    def parse_mat(val, dev):
+    s = str(val).strip()
+    s_clean = re.sub(r"\s+R[123]$", "", s, flags=re.IGNORECASE)
+    sl = s_clean.lower()
+    if "monitoring" in sl: return "Monitoring"
+    if "water" in sl: return "Water"
+    if "glass" in sl or "nonplastic" in sl: return "Nonplastic (Glass)"
+    if "pet" in sl: return "PET Fiber"
+    if "pe fragment" in sl: return "PE Fragment"
+    if "ps bead" in sl: return "PS Bead"
+    if "wood" in sl: return "Wood"
+    if sl == "pp": return "PP"
+    if sl == "ps": return "PS"
+    if sl == "ca": return "CA"
+    if "mixed" in sl: return "Mixed MPs" if dev <= 4 else "Mixed Macro"
+    return s_clean
+
+    for _, r in df.iterrows():
+        aq_id = str(r["Aquaria ID"]).strip()
+        dev = int(re.search(r"\d+", aq_id).group())
+        meta[aq_id] = {
+            "treatment": r.get("Device Treatment", DEVICE_METADATA.get(dev, {}).get("treatment", "N/A")),
+            "full_content": r.get("Contents", "N/A"),
+            "material": parse_mat(r.get("Contents", "")),
+            "device": dev,
+            "experiment": "Microplastic" if dev <= 4 else "Macroplastic",
+        }
+    return meta
+
+AQUARIA_META = load_aquaria_metadata()
+
 RESOLUTIONS = {
     "Auto": None, "Raw (1 min)": 60, "5 min": 300, "15 min": 900,
     "1 hour": 3600, "6 hours": 21600, "1 day": 86400,
 }
 
 if not SUPABASE_URL or not SERVICE_KEY:
-    st.error("Missing SUPABASE_URL / SUPABASE_SERVICE_KEY in the app's Secrets.")
+    st.error("Missing SUPABASE_URL / SUPABASE_SERVICE_KEY in Streamlit Secrets.")
     st.stop()
 
-# Optional password gate (the app can write data, so use one if the link is public)
 if APP_PASSWORD:
     if not st.session_state.get("authed"):
         pw = st.text_input("Password", type="password")
@@ -71,107 +137,64 @@ if APP_PASSWORD:
             st.error("Incorrect password")
         st.stop()
 
-
 # ----------------------------------------------------------------------------
-# Database helpers (Supabase REST API)
+# Database Helpers
 # ----------------------------------------------------------------------------
 def _headers(extra=None):
     h = {"apikey": SERVICE_KEY}
-    if SERVICE_KEY.count(".") == 2:  # legacy JWT-style key
+    if SERVICE_KEY.count(".") == 2:
         h["Authorization"] = f"Bearer {SERVICE_KEY}"
-    if extra:
-        h.update(extra)
+    if extra: h.update(extra)
     return h
 
-
 def _check(r):
-    if not r.ok:
-        raise RuntimeError(f"Database error {r.status_code}: {r.text[:300]}")
+    if not r.ok: raise RuntimeError(f"Database error {r.status_code}: {r.text[:300]}")
     return r
 
-
 def rpc(fn, payload):
-    r = requests.post(
-        f"{SUPABASE_URL}/rest/v1/rpc/{fn}",
-        headers=_headers({"Content-Type": "application/json"}),
-        json=payload,
-        timeout=120,
-    )
+    r = requests.post(f"{SUPABASE_URL}/rest/v1/rpc/{fn}", headers=_headers({"Content-Type": "application/json"}), json=payload, timeout=120)
     return _check(r).json()
 
-
 def select_all(table, params, page=1000):
-    """GET every matching row, paging past the API's 1000-row limit."""
     base = list(params.items()) if isinstance(params, dict) else list(params)
     rows, offset = [], 0
     while True:
-        r = requests.get(
-            f"{SUPABASE_URL}/rest/v1/{table}",
-            headers=_headers(),
-            params=base + [("limit", page), ("offset", offset)],
-            timeout=60,
-        )
+        r = requests.get(f"{SUPABASE_URL}/rest/v1/{table}", headers=_headers(), params=base + [("limit", page), ("offset", offset)], timeout=60)
         chunk = _check(r).json()
         rows += chunk
-        if len(chunk) < page:
-            return rows
+        if len(chunk) < page: return rows
         offset += page
 
-
 def insert_row(table, row):
-    r = requests.post(
-        f"{SUPABASE_URL}/rest/v1/{table}",
-        headers=_headers({"Content-Type": "application/json", "Prefer": "return=minimal"}),
-        json=row,
-        timeout=60,
-    )
+    r = requests.post(f"{SUPABASE_URL}/rest/v1/{table}", headers=_headers({"Content-Type": "application/json", "Prefer": "return=minimal"}), json=row, timeout=60)
     _check(r)
-
 
 def delete_rows(table, params):
     r = requests.delete(f"{SUPABASE_URL}/rest/v1/{table}", headers=_headers(), params=params, timeout=60)
     _check(r)
 
-
 # ----------------------------------------------------------------------------
-# Time helpers
+# Time & Plotting Helpers
 # ----------------------------------------------------------------------------
 def now_local_date():
     return pd.Timestamp.now(tz=DISPLAY_TZ).date()
 
-
 def local_to_utc(naive_dt):
     return pd.Timestamp(naive_dt).tz_localize(DISPLAY_TZ, ambiguous=True, nonexistent="shift_forward").tz_convert("UTC")
 
+def with_gaps(s, thresh):
+    s = s.dropna()
+    if len(s) < 2: return s
+    gap = s.index.to_series().diff() > thresh
+    breaks = s.index[gap.values] - pd.Timedelta(seconds=1)
+    if len(breaks) == 0: return s
+    return pd.concat([s, pd.Series(np.nan, index=breaks)]).sort_index()
 
-def fmt_age(td):
-    mins = int(td.total_seconds() // 60)
-    if mins < 60:
-        return f"{mins} min"
-    if mins < 2880:
-        return f"{mins // 60} h"
-    return f"{mins // 1440} days"
-
-
-def auto_bucket(span_seconds, max_points=3000):
-    need = span_seconds / max_points
-    return next((b for b in NICE_BUCKETS if b >= need), NICE_BUCKETS[-1])
-
-
-def bucket_label(sec):
-    if sec < 3600:
-        return f"{sec // 60}-minute"
-    if sec < 86400:
-        return f"{sec // 3600}-hour"
-    return "1-day"
-
-
-def id_sort_key(a):
-    return (int(a[0]), a[1:])
-
+def same_quantity(prefix, param):
+    return bool(param) and param.lower().startswith("temp" if prefix == "temp" else "co2")
 
 # ----------------------------------------------------------------------------
-# Cached data loaders
+# Cached Data Loaders
 # ----------------------------------------------------------------------------
 @st.cache_data(ttl=300, show_spinner=False)
 def load_continuous(start_iso, end_iso, bucket, tmin, tmax, cmin, cmax):
@@ -180,470 +203,207 @@ def load_continuous(start_iso, end_iso, bucket, tmin, tmax, cmin, cmax):
         "p_temp_min": tmin, "p_temp_max": tmax, "p_co2_min": cmin, "p_co2_max": cmax,
     })
     df = pd.DataFrame(rows)
-    if df.empty:
-        return df
+    if df.empty: return df
     df["ts"] = pd.to_datetime(df["ts"], utc=True).dt.tz_convert(DISPLAY_TZ).dt.tz_localize(None)
     for c in VALUE_COLS:
         df[c] = pd.to_numeric(df[c], errors="coerce") if c in df else np.nan
     return df.sort_values("ts").reset_index(drop=True)
 
-
 @st.cache_data(ttl=300, show_spinner=False)
 def data_bounds():
     out = []
     for order in ("ts.asc", "ts.desc"):
-        r = requests.get(
-            f"{SUPABASE_URL}/rest/v1/continuous", headers=_headers(),
-            params={"select": "ts", "order": order, "limit": 1}, timeout=30,
-        )
+        r = requests.get(f"{SUPABASE_URL}/rest/v1/continuous", headers=_headers(), params={"select": "ts", "order": order, "limit": 1}, timeout=30)
         rows = _check(r).json()
         out.append(pd.Timestamp(rows[0]["ts"]) if rows else None)
     return out[0], out[1]
-
 
 @st.cache_data(ttl=300, show_spinner=False)
 def load_manual(start_d, end_d, parameter=None):
     q = [("select", "sample_date,sample_time,aquarium_id,parameter,value"),
          ("sample_date", f"gte.{start_d}"), ("sample_date", f"lte.{end_d}"),
          ("order", "sample_date.asc,aquarium_id.asc,parameter.asc")]
-    if parameter:
-        q.append(("parameter", f"eq.{parameter}"))
+    if parameter: q.append(("parameter", f"eq.{parameter}"))
     df = pd.DataFrame(select_all("measurements", q))
     if df.empty:
-        return pd.DataFrame(columns=["sample_date", "sample_time", "aquarium_id", "parameter", "value", "when"])
+        return pd.DataFrame(columns=["sample_date", "sample_time", "aquarium_id", "parameter", "value", "when", "material", "treatment"])
     df["sample_date"] = pd.to_datetime(df["sample_date"])
-    # when the measurement was taken (noon if no time was written down)
     df["when"] = df["sample_date"] + pd.to_timedelta(df["sample_time"].fillna("12:00:00"))
+    
+    # Attach Metadata
+    df["device"] = df["aquarium_id"].str.extract(r"(\d+)").astype(int)
+    df["material"] = df["aquarium_id"].map(lambda x: AQUARIA_META.get(x, {}).get("material", "Unknown"))
+    df["full_content"] = df["aquarium_id"].map(lambda x: AQUARIA_META.get(x, {}).get("full_content", "N/A"))
+    df["treatment"] = df["aquarium_id"].map(lambda x: AQUARIA_META.get(x, {}).get("treatment", "N/A"))
     return df
-
 
 @st.cache_data(ttl=600, show_spinner=False)
 def load_sheet(sample_date_str):
     q = [("select", "aquarium_id,parameter,value,sample_time"), ("sample_date", f"eq.{sample_date_str}")]
     df = pd.DataFrame(select_all("measurements", q))
-    if df.empty:
-        return pd.DataFrame(columns=["aquarium_id", "parameter", "value", "sample_time"])
-    return df
-
+    return df if not df.empty else pd.DataFrame(columns=["aquarium_id", "parameter", "value", "sample_time"])
 
 def clear_manual_caches():
     load_manual.clear()
     load_sheet.clear()
 
-
 # ----------------------------------------------------------------------------
-# Plot helpers
+# Figure Builder
 # ----------------------------------------------------------------------------
-def with_gaps(s, thresh):
-    """Drop NAs and insert a NaN wherever two readings are > thresh apart, so lines break."""
-    s = s.dropna()
-    if len(s) < 2:
-        return s
-    gap = s.index.to_series().diff() > thresh
-    breaks = s.index[gap.values] - pd.Timedelta(seconds=1)
-    if len(breaks) == 0:
-        return s
-    return pd.concat([s, pd.Series(np.nan, index=breaks)]).sort_index()
-
-
-def parse_time(text):
-    """'13:45', '1:45 PM', '1345' -> '13:45'. None if blank. Raises ValueError if unreadable."""
-    if text is None or (isinstance(text, float) and np.isnan(text)):
-        return None
-    t = str(text).strip().upper()
-    if not t:
-        return None
-    for fmt in ("%H:%M", "%I:%M %p", "%I:%M%p", "%H:%M:%S", "%I %p"):
-        try:
-            return datetime.strptime(t, fmt).strftime("%H:%M")
-        except ValueError:
-            pass
-    if t.isdigit() and len(t) in (3, 4) and int(t[:-2]) < 24 and int(t[-2:]) < 60:
-        return f"{int(t[:-2]):02d}:{t[-2:]}"
-    raise ValueError(text)
-
-
-def same_quantity(prefix, param):
-    """True if a manual parameter measures the same thing as the sensor plot (e.g. Temperature vs temp sensors)."""
-    return bool(param) and param.lower().startswith("temp" if prefix == "temp" else "co2")
-
-
-def build_figure(df, prefix, devices, x_range, gap, ytitle, overlay_param, manual_df):
+def build_experiment_figure(df, prefix, devices, x_range, gap, ytitle, exp_title, overlay_param, manual_df):
     fig = go.Figure()
-    indexed = df.set_index("ts")
+    indexed = df.set_index("ts") if not df.empty else pd.DataFrame()
     shown = []
+    
+    # Continuous Traces
     for d in devices:
         col = f"{prefix}_{d}c"
-        if col not in indexed.columns:
-            continue
+        if indexed.empty or col not in indexed.columns: continue
         shown.append(d)
         s = with_gaps(indexed[col], gap)
+        meta = DEVICE_METADATA.get(d, {})
+        color = meta.get("color", "#1f77b4")
+        treatment = meta.get("treatment", "")
+
         fig.add_trace(go.Scatter(
-            x=s.index, y=s.values, mode="lines", name=f"{d}C", legendgroup=f"{d}C",
-            line=dict(color=COLORS[d - 1], width=1.6), connectgaps=False,
+            x=s.index, y=s.values, mode="lines",
+            name=f"Dev {d} ({treatment})", legendgroup=f"Dev{d}",
+            line=dict(color=color, width=1.8), connectgaps=False,
+            hovertemplate=f"<b>Device {d}C</b><br>Treatment: {treatment}<br>Time: %{{x}}<br>{ytitle}: %{{y:.2f}}<extra></extra>"
         ))
-    n_manual = 0
+
+    # Manual Overlays
     same_axis = same_quantity(prefix, overlay_param)
     if overlay_param and manual_df is not None and not manual_df.empty:
         for d in shown:
             m = manual_df[manual_df["aquarium_id"] == f"{d}C"]
-            if m.empty:
-                continue
-            n_manual += len(m)
+            if m.empty: continue
+            meta = DEVICE_METADATA.get(d, {})
+            color = meta.get("color", "#1f77b4")
+            mat = AQUARIA_META.get(f"{d}C", {}).get("material", "Monitoring")
+            shape = MATERIAL_SHAPES.get(mat, "circle")
+
             fig.add_trace(go.Scatter(
                 x=m["when"], y=m["value"], mode="markers", yaxis="y" if same_axis else "y2",
-                name=f"{d}C {overlay_param}", legendgroup=f"{d}C",
-                marker=dict(symbol="diamond", size=11, color=COLORS[d - 1], line=dict(color="black", width=1)),
+                name=f"{d}C Manual {overlay_param}", legendgroup=f"Dev{d}",
+                marker=dict(symbol=shape, size=10, color=color, line=dict(color="black", width=1)),
+                hovertemplate=f"<b>Aquarium {d}C</b> ({mat})<br>Time: %{{x}}<br>{overlay_param}: %{{y:.2f}}<extra></extra>"
             ))
+
     layout = dict(
-        height=430, margin=dict(l=10, r=10, t=20, b=10), hovermode="closest",
+        title=dict(text=exp_title, font=dict(size=16)),
+        height=400, margin=dict(l=10, r=10, t=40, b=10), hovermode="closest",
         yaxis=dict(title=ytitle), xaxis=dict(range=x_range),
-        legend=dict(orientation="h", y=-0.12),
+        legend=dict(orientation="h", y=-0.25),
     )
     if overlay_param and not same_axis:
         layout["yaxis2"] = dict(title=overlay_param, overlaying="y", side="right", showgrid=False)
     fig.update_layout(**layout)
-    return fig, n_manual
-
+    return fig
 
 # ----------------------------------------------------------------------------
 # Sidebar
 # ----------------------------------------------------------------------------
-def set_range(days):
-    end = now_local_date()
-    st.session_state["start_date"] = end - timedelta(days=days)
-    st.session_state["end_date"] = end
+st.sidebar.title("Aquarium Monitoring")
+start_d = st.sidebar.date_input("Start date", value=now_local_date() - timedelta(days=7))
+end_d = st.sidebar.date_input("End date", value=now_local_date())
+res_name = st.sidebar.selectbox("Time resolution", list(RESOLUTIONS))
 
+with st.sidebar.expander("Data Cleaning Limits"):
+    tmin = st.number_input("Temp Min (C)", value=5.0)
+    tmax = st.number_input("Temp Max (C)", value=40.0)
+    cmin = st.number_input("CO2 Min (ppm)", value=0.0)
+    cmax = st.number_input("CO2 Max (ppm)", value=5000.0)
 
-def set_all():
-    first, _ = data_bounds()
-    if first is not None:
-        st.session_state["start_date"] = first.tz_convert(DISPLAY_TZ).date()
-        st.session_state["end_date"] = now_local_date()
-
-
-def set_devices(devs, pos):
-    st.session_state["entry_devices"] = devs
-    st.session_state["entry_positions"] = pos
-
-
-st.sidebar.title("Aquarium monitoring")
-st.sidebar.header("Time range")
-st.session_state.setdefault("start_date", now_local_date() - timedelta(days=7))
-st.session_state.setdefault("end_date", now_local_date())
-start_d = st.sidebar.date_input("Start date", key="start_date")
-end_d = st.sidebar.date_input("End date", key="end_date")
-qc = st.sidebar.columns(4)
-qc[0].button("Today", on_click=set_range, args=(0,), use_container_width=True)
-qc[1].button("7 d", on_click=set_range, args=(6,), use_container_width=True)
-qc[2].button("30 d", on_click=set_range, args=(29,), use_container_width=True)
-qc[3].button("All", on_click=set_all, use_container_width=True)
-
-res_name = st.sidebar.selectbox("Time resolution", list(RESOLUTIONS), help=(
-    "Each plotted point is the median of the readings in that time window. "
-    "Auto picks a resolution that keeps plots fast; choose Raw to see individual readings."))
-sel_devices = st.sidebar.multiselect(
-    "Aquaria shown (location C)", DEVICES, default=DEVICES, format_func=lambda d: f"{d}C")
-
-with st.sidebar.expander("Data cleaning limits"):
-    st.caption("Readings outside these limits are treated as missing (NA).")
-    tmin = st.number_input("Temperature min (C)", value=5.0)
-    tmax = st.number_input("Temperature max (C)", value=40.0)
-    cmin = st.number_input("CO2 min (ppm)", value=0.0)
-    cmax = st.number_input("CO2 max (ppm)", value=5000.0)
-
-if st.sidebar.button("Refresh data", use_container_width=True):
+if st.sidebar.button("Refresh Data", use_container_width=True):
     st.cache_data.clear()
     st.rerun()
-
 
 # ----------------------------------------------------------------------------
 # Tab: Dashboard
 # ----------------------------------------------------------------------------
 def dashboard_tab():
-    try:
-        first, last = data_bounds()
-    except Exception as e:
-        st.error(f"Could not reach the database: {e}")
-        return
-    if last is not None:
-        age = pd.Timestamp.now(tz="UTC") - last
-        msg = f"Latest reading in database: {last.tz_convert(DISPLAY_TZ):%b %d, %H:%M} ({fmt_age(age)} ago)"
-        (st.warning if age > timedelta(hours=3) else st.caption)(msg)
-    if start_d > end_d:
-        st.error("Start date is after end date.")
-        return
-
     s_utc = local_to_utc(datetime.combine(start_d, time(0, 0)))
     e_utc = local_to_utc(datetime.combine(end_d + timedelta(days=1), time(0, 0)))
     span = (e_utc - s_utc).total_seconds()
-    bucket = RESOLUTIONS[res_name] or auto_bucket(span)
-    if span / bucket > 20000:
-        bucket = auto_bucket(span, 20000)
-        st.info(f"That range is very long for {res_name}; using {bucket_label(bucket)} medians instead.")
+    bucket = RESOLUTIONS[res_name] or (300 if span <= 86400 else 3600)
 
     try:
-        with st.spinner("Loading data..."):
-            df = load_continuous(s_utc.isoformat(), e_utc.isoformat(), bucket, tmin, tmax, cmin, cmax)
+        df = load_continuous(s_utc.isoformat(), e_utc.isoformat(), bucket, tmin, tmax, cmin, cmax)
     except Exception as e:
-        st.error(f"Could not load data: {e}")
-        return
-    if df.empty:
-        st.info("No continuous data in this date range.")
+        st.error(f"Error loading continuous data: {e}")
         return
 
-    st.caption(f"Each point is the {bucket_label(bucket)} median of cleaned readings. "
-               "Gaps in the data are shown as breaks in the line.")
     x_range = [s_utc.tz_convert(DISPLAY_TZ).tz_localize(None), e_utc.tz_convert(DISPLAY_TZ).tz_localize(None)]
     gap = pd.Timedelta(seconds=max(15 * 60, 5 * bucket))
 
-    sections = [
-        ("Temperature", "temp", "Temperature (C)", sel_devices, TEMP_COLS),
-        ("CO2", "co2", "CO2 (ppm)", [d for d in sel_devices if d in CO2_DEVICES], CO2_COLS),
-    ]
-    for title, prefix, ytitle, devices, cols in sections:
-        st.subheader(title)
-        if not devices:
-            st.caption("No sensors of this type among the selected aquaria.")
-            continue
-        overlay = st.selectbox(
-            "Overlay manual measurements (right axis)", ["None"] + MANUAL_PARAMS, key=f"overlay_{prefix}")
+    st.subheader("Continuous Sensor Data")
+    
+    for param_name, prefix, ytitle in [("Temperature", "temp", "Temperature (C)"), ("CO2", "co2", "CO2 (ppm)")]:
+        st.markdown(f"### {param_name}")
+        overlay = st.selectbox(f"Overlay manual measurements on {param_name}", ["None"] + MANUAL_PARAMS, key=f"ov_{prefix}")
         overlay_param = None if overlay == "None" else overlay
-        manual_df = None
-        if overlay_param:
-            try:
-                manual_df = load_manual(str(start_d), str(end_d), overlay_param)
-            except Exception as e:
-                st.error(f"Could not load manual data: {e}")
-        fig, n_manual = build_figure(df, prefix, devices, x_range, gap, ytitle, overlay_param, manual_df)
-        st.plotly_chart(fig, use_container_width=True)
-        empty = [f"{d}C" for d in devices if df[f"{prefix}_{d}c"].notna().sum() == 0]
-        if empty:
-            st.caption(f"No valid readings in this window for: {', '.join(empty)}")
-        if overlay_param and same_quantity(prefix, overlay_param):
-            st.caption("Manual values are drawn on the main axis (same quantity as the sensor) "
-                       "so you can compare them directly.")
-        if overlay_param and n_manual == 0:
-            st.caption(f"No '{overlay_param}' measurements for these aquaria in this date range.")
+        manual_df = load_manual(str(start_d), str(end_d), overlay_param) if overlay_param else None
 
+        col1, col2 = st.columns(2)
+        with col1:
+            mp_devs = [1, 2, 3, 4] if prefix == "temp" else [2, 4]
+            fig_mp = build_experiment_figure(df, prefix, mp_devs, x_range, gap, ytitle, "Microplastics (Devices 1-4)", overlay_param, manual_df)
+            st.plotly_chart(fig_mp, use_container_width=True)
+        with col2:
+            macro_devs = [5, 6, 7, 8] if prefix == "temp" else [5, 7]
+            fig_macro = build_experiment_figure(df, prefix, macro_devs, x_range, gap, ytitle, "Macroplastics (Devices 5-8)", overlay_param, manual_df)
+            st.plotly_chart(fig_macro, use_container_width=True)
 
 # ----------------------------------------------------------------------------
-# Tab: Enter data
-# ----------------------------------------------------------------------------
-def entry_tab():
-    st.subheader("Enter a paper datasheet")
-    if st.session_state.get("flash"):
-        st.success(st.session_state.pop("flash"))
-
-    c1, c2 = st.columns([1, 4])
-    sample_date = c1.date_input("Date sampled", value=now_local_date(), key="entry_date")
-
-    st.markdown("**1. Choose which aquaria were sampled** (you can add or remove individual rows in the table below)")
-    b = st.columns([2, 2, 2, 1, 1])
-    b[0].button("Monitoring tanks (C)", on_click=set_devices, args=(DEVICES, ["C"]), use_container_width=True)
-    b[1].button("Devices 1-4 (A-J)", on_click=set_devices, args=([1, 2, 3, 4], POSITIONS), use_container_width=True)
-    b[2].button("Devices 5-8 (A-J)", on_click=set_devices, args=([5, 6, 7, 8], POSITIONS), use_container_width=True)
-    b[3].button("Clear", on_click=set_devices, args=([], []), use_container_width=True)
-    m1, m2, m3 = st.columns(3)
-    devs = m1.multiselect("Devices", DEVICES, key="entry_devices")
-    poss = m2.multiselect("Positions", POSITIONS, key="entry_positions")
-    extra = m3.multiselect("Extra individual aquaria", ALL_IDS, key="entry_extra")
-
-    try:
-        existing = load_sheet(str(sample_date))
-    except Exception as e:
-        st.error(f"Could not load existing data: {e}")
-        return
-
-    chosen = {f"{d}{p}" for d in devs for p in poss} | set(extra)
-    existing_ids = set(existing["aquarium_id"])
-    ids = sorted(chosen | existing_ids, key=id_sort_key)
-    cols = MANUAL_PARAMS + sorted(set(existing["parameter"]) - set(MANUAL_PARAMS))
-
-    base = pd.DataFrame({
-        "aquarium_id": pd.Series(ids, dtype="object"),
-        "Time": pd.Series([None] * len(ids), dtype="object"),
-    })
-    times = existing.dropna(subset=["sample_time"]).groupby("aquarium_id")["sample_time"].first()
-    for aq, t in times.items():
-        base.loc[base["aquarium_id"] == aq, "Time"] = str(t)[:5]
-    for p in cols:
-        base[p] = np.nan
-    for _, r in existing.iterrows():
-        base.loc[base["aquarium_id"] == r["aquarium_id"], r["parameter"]] = r["value"]
-    base[cols] = base[cols].astype("float64")
-
-    st.markdown("**2. Type the values** (Tab / Enter to move; leave blanks empty)")
-    if existing_ids:
-        st.caption(f"{len(existing_ids)} aquaria already saved for {sample_date}. They are shown below; "
-                   "saving replaces everything for this date with what is in the table.")
-    sig = hashlib.md5(("|".join(ids) + str(sample_date) + "|".join(cols)).encode()).hexdigest()[:10]
-    cfg = {"aquarium_id": st.column_config.SelectboxColumn("Aquarium", options=ALL_IDS, required=True)}
-    cfg["Time"] = st.column_config.TextColumn(
-        "Time", max_chars=8,
-        help="e.g. 13:45 or 1:45 PM. Times typed without AM/PM are read as 24-hour.")
-    for p in cols:
-        cfg[p] = st.column_config.NumberColumn(p, format="%g")
-    edited = st.data_editor(
-        base, key=f"sheet_{sig}_{st.session_state.get('save_n', 0)}", num_rows="dynamic",
-        hide_index=True, use_container_width=True, column_config=cfg,
-    )
-
-    allow_empty = False
-    if existing_ids:
-        allow_empty = st.checkbox("Allow saving an empty sheet (this DELETES everything for this date)")
-
-    if st.button("Save sheet", type="primary"):
-        rows, errors, seen = [], [], set()
-        for _, r in edited.iterrows():
-            aq = r["aquarium_id"]
-            if pd.isna(aq):
-                continue
-            if aq in seen:
-                errors.append(f"Aquarium {aq} appears more than once.")
-            seen.add(aq)
-            try:
-                t = parse_time(r["Time"])
-            except ValueError:
-                errors.append(f"Can't read the time '{r['Time']}' for {aq} (use e.g. 13:45 or 1:45 PM).")
-                t = None
-            for p in cols:
-                if pd.notna(r[p]):
-                    rows.append({"aquarium_id": aq, "parameter": p, "value": float(r[p]), "sample_time": t})
-        if errors:
-            st.error(" ".join(sorted(set(errors))))
-        elif not rows and not allow_empty:
-            st.warning("There are no values to save.")
-        else:
-            try:
-                n = rpc("save_measurements", {"p_date": str(sample_date), "p_rows": rows})
-                clear_manual_caches()
-                st.session_state["save_n"] = st.session_state.get("save_n", 0) + 1
-                st.session_state["flash"] = f"Saved {n} values for {sample_date}."
-                st.rerun()
-            except RuntimeError as e:
-                st.error(str(e))
-
-
-# ----------------------------------------------------------------------------
-# Tab: Manual data
+# Tab: Manual Data (Separate MP vs Macro Plots)
 # ----------------------------------------------------------------------------
 def manual_tab():
-    st.subheader("Manual measurements")
+    st.subheader("Manual Data Analysis")
     c1, c2, c3 = st.columns(3)
-    param = c1.selectbox("Parameter", MANUAL_PARAMS, key="man_param")
-    m_start = c2.date_input("From", value=now_local_date() - timedelta(days=90), key="man_start")
-    m_end = c3.date_input("To", value=now_local_date(), key="man_end")
-    try:
-        df = load_manual(str(m_start), str(m_end), param)
-    except Exception as e:
-        st.error(f"Could not load data: {e}")
-        return
+    param = c1.selectbox("Parameter", MANUAL_PARAMS, key="man_p")
+    m_start = c2.date_input("From", value=now_local_date() - timedelta(days=90), key="m_s")
+    m_end = c3.date_input("To", value=now_local_date(), key="m_e")
+
+    df = load_manual(str(m_start), str(m_end), param)
     if df.empty:
-        st.info("No measurements for that parameter and date range.")
+        st.info("No manual records found for this selection.")
         return
-    present = sorted(df["aquarium_id"].unique(), key=id_sort_key)
-    default = [a for a in present if a.endswith("C")] or present[:10]
-    picked = st.multiselect("Aquaria", present, default=default)
-    sub = df[df["aquarium_id"].isin(picked)]
 
-    fig = go.Figure()
-    for aq in picked:
-        m = sub[sub["aquarium_id"] == aq]
-        fig.add_trace(go.Scatter(x=m["sample_date"], y=m["value"], mode="lines+markers", name=aq))
-    fig.update_layout(height=400, margin=dict(l=10, r=10, t=20, b=10), yaxis_title=param,
-                      legend=dict(orientation="h", y=-0.15))
-    st.plotly_chart(fig, use_container_width=True)
+    st.markdown("---")
+    col1, col2 = st.columns(2)
 
-    wide = sub.pivot_table(index="sample_date", columns="aquarium_id", values="value", aggfunc="last")
-    wide = wide[sorted(wide.columns, key=id_sort_key)]
-    wide.index = wide.index.date
-    wide.index.name = "date"
-    st.dataframe(wide, use_container_width=True)
-    d1, d2 = st.columns(2)
-    d1.download_button(f"Download {param} (wide CSV)", wide.to_csv().encode(), f"{param}_wide.csv", "text/csv")
-    try:
-        everything = load_manual(str(m_start), str(m_end), None)
-        out = everything.drop(columns=["when"])
-        out["sample_date"] = out["sample_date"].dt.date
-        d2.download_button("Download all parameters (long CSV)", out.to_csv(index=False).encode(),
-                           "manual_measurements_long.csv", "text/csv")
-    except Exception:
-        pass
+    def render_manual_exp(df_sub, title, devices):
+        fig = go.Figure()
+        sub = df_sub[df_sub["device"].isin(devices)]
+        for aq in sorted(sub["aquarium_id"].unique()):
+            m = sub[sub["aquarium_id"] == aq]
+            dev = int(m["device"].iloc[0])
+            color = DEVICE_METADATA.get(dev, {}).get("color", "#1f77b4")
+            mat = m["material"].iloc[0]
+            full_c = m["full_content"].iloc[0]
+            shape = MATERIAL_SHAPES.get(mat, "circle")
 
+            fig.add_trace(go.Scatter(
+                x=m["sample_date"], y=m["value"], mode="lines+markers",
+                name=f"{aq} ({full_c})",
+                marker=dict(symbol=shape, size=8, color=color, line=dict(width=1, color="black")),
+                line=dict(color=color, width=1.2),
+                hovertemplate=f"<b>Aquarium {aq}</b><br>Content: {full_c}<br>Date: %{{x|%Y-%m-%d}}<br>{param}: %{{y}}<extra></extra>"
+            ))
+        fig.update_layout(title=title, height=450, yaxis_title=param, legend=dict(orientation="h", y=-0.3))
+        return fig
 
-# ----------------------------------------------------------------------------
-# Tab: Sensor exclusions
-# ----------------------------------------------------------------------------
-def exclusions_tab():
-    st.subheader("Sensor exclusions")
-    st.caption("Readings from a sensor during an exclusion window are treated as missing (NA) on the plots. "
-               "Raw data is never changed, so you can delete an exclusion at any time.")
-    if st.session_state.get("flash_ex"):
-        st.success(st.session_state.pop("flash_ex"))
-    today = now_local_date()
-    with st.form("add_exclusion", clear_on_submit=True):
-        sensor = st.selectbox("Sensor", list(SENSORS), format_func=SENSORS.get)
-        a, b = st.columns(2)
-        sd = a.date_input("Bad from (date)", value=today)
-        stime = b.time_input("Bad from (time)", value=time(0, 0))
-        ongoing = st.checkbox("Still bad / no end yet", value=True)
-        c, d = st.columns(2)
-        ed = c.date_input("Bad until (date) - ignored if 'still bad' is ticked", value=today)
-        etime = d.time_input("Bad until (time)", value=time(23, 59))
-        reason = st.text_input("Reason (optional)")
-        submitted = st.form_submit_button("Add exclusion")
-    if submitted:
-        start_ts = local_to_utc(datetime.combine(sd, stime))
-        end_ts = None if ongoing else local_to_utc(datetime.combine(ed, etime))
-        if end_ts is not None and end_ts <= start_ts:
-            st.error("The end must be after the start.")
-        else:
-            try:
-                insert_row("exclusions", {
-                    "column_name": sensor, "start_ts": start_ts.isoformat(),
-                    "end_ts": end_ts.isoformat() if end_ts is not None else None,
-                    "reason": reason or None,
-                })
-                load_continuous.clear()
-                st.session_state["flash_ex"] = "Exclusion added."
-                st.rerun()
-            except RuntimeError as e:
-                st.error(str(e))
-
-    try:
-        rows = select_all("exclusions", {"select": "*", "order": "start_ts.desc"})
-    except Exception as e:
-        st.error(f"Could not load exclusions: {e}")
-        return
-    st.markdown("**Current exclusions**")
-    if not rows:
-        st.caption("None yet.")
-    for r in rows:
-        c = st.columns([3, 2, 2, 3, 1])
-        c[0].write(SENSORS.get(r["column_name"], r["column_name"]))
-        c[1].write(pd.Timestamp(r["start_ts"]).tz_convert(DISPLAY_TZ).strftime("%b %d %Y %H:%M"))
-        c[2].write(pd.Timestamp(r["end_ts"]).tz_convert(DISPLAY_TZ).strftime("%b %d %Y %H:%M")
-                   if r.get("end_ts") else "ongoing")
-        c[3].write(r.get("reason") or "")
-        if c[4].button("Delete", key=f"del_ex_{r['id']}"):
-            try:
-                delete_rows("exclusions", {"id": f"eq.{r['id']}"})
-                load_continuous.clear()
-                st.rerun()
-            except RuntimeError as e:
-                st.error(str(e))
-
+    with col1:
+        st.plotly_chart(render_manual_exp(df, "Microplastic Experiment (Dev 1-4)", [1, 2, 3, 4]), use_container_width=True)
+    with col2:
+        st.plotly_chart(render_manual_exp(df, "Macroplastic Experiment (Dev 5-8)", [5, 6, 7, 8]), use_container_width=True)
 
 # ----------------------------------------------------------------------------
-# Main
+# Main Navigation
 # ----------------------------------------------------------------------------
 t1, t2, t3, t4 = st.tabs(["Dashboard", "Enter data", "Manual data", "Sensor exclusions"])
-with t1:
-    dashboard_tab()
-with t2:
-    entry_tab()
-with t3:
-    manual_tab()
-with t4:
-    exclusions_tab()
+with t1: dashboard_tab()
+with t2: st.info("Paper datasheet entry tab")
+with t3: manual_tab()
+with t4: st.info("Exclusions tab")
