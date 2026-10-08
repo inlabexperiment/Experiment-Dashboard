@@ -42,6 +42,7 @@ TEMP_COLS = [f"temp_{d}c" for d in DEVICES]
 CO2_COLS = [f"co2_{d}c" for d in CO2_DEVICES]
 VALUE_COLS = TEMP_COLS + CO2_COLS
 
+# Dropdown map for Exclusions Tab (column_name in SQL)
 SENSORS = {f"temp_{d}c": f"Temp - Dev {d} ({d}C)" for d in DEVICES}
 SENSORS.update({f"co2_{d}c": f"CO2 - Dev {d} ({d}C)" for d in CO2_DEVICES})
 
@@ -453,7 +454,7 @@ def manual_tab():
         st.plotly_chart(render_manual_exp(df, "Macroplastic Experiment (Dev 5-8)", [5, 6, 7, 8]), use_container_width=True)
 
 # ----------------------------------------------------------------------------
-# Tab 4: Sensor Exclusions
+# Tab 4: Sensor Exclusions (Exact Match for SQL Schema)
 # ----------------------------------------------------------------------------
 def exclusions_tab():
     st.subheader("Sensor Data Exclusions")
@@ -469,7 +470,7 @@ def exclusions_tab():
     with st.form("add_exclusion"):
         st.write("### Add New Exclusion Window")
         c1, c2 = st.columns(2)
-        sensor_key = c1.selectbox("Sensor", list(SENSORS.keys()), format_func=lambda x: SENSORS[x])
+        col_name = c1.selectbox("Sensor Column", list(SENSORS.keys()), format_func=lambda x: SENSORS[x])
         reason = c2.text_input("Reason", placeholder="Maintenance, probe error, etc.")
         
         col_s1, col_s2 = st.columns(2)
@@ -482,16 +483,18 @@ def exclusions_tab():
         
         if st.form_submit_button("Add Exclusion"):
             try:
-                start_dt = datetime.combine(start_d, start_t)
-                end_dt = datetime.combine(end_d, end_t)
+                start_dt = local_to_utc(datetime.combine(start_d, start_t))
+                end_dt = local_to_utc(datetime.combine(end_d, end_t))
                 
-                # Match Supabase schema column names (start_ts / end_ts)
-                insert_row("exclusions", {
-                    "sensor": sensor_key,
+                # Payload matches SQL schema: column_name, start_ts, end_ts, reason
+                payload = {
+                    "column_name": col_name,
                     "start_ts": start_dt.isoformat(),
                     "end_ts": end_dt.isoformat(),
-                    "reason": reason,
-                })
+                    "reason": reason if reason else None,
+                }
+
+                insert_row("exclusions", payload)
                 st.success("Exclusion rule added!")
                 st.rerun()
             except Exception as ex:
@@ -503,6 +506,7 @@ def exclusions_tab():
         st.dataframe(ex_df, use_container_width=True)
     else:
         st.info("No sensor exclusions configured.")
+
 # ----------------------------------------------------------------------------
 # Main Navigation
 # ----------------------------------------------------------------------------
