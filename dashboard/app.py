@@ -356,14 +356,14 @@ def dashboard_tab():
             st.plotly_chart(fig_macro, use_container_width=True)
 
 # ----------------------------------------------------------------------------
-# Tab 2: Enter Data (With Device & Spot-Check Selection Filtering)
+# Tab 2: Enter Data (Per-Aquarium Sample Time Column Enabled)
 # ----------------------------------------------------------------------------
 def data_entry_tab():
     st.subheader("Paper Datasheet Entry")
     
     c1, c2, c3 = st.columns(3)
     s_date = c1.date_input("Sample Date", value=now_local_date(), key="entry_date")
-    s_time = c2.time_input("Sample Time", value=time(9, 0), key="entry_time")
+    default_time = c2.time_input("Sample Time (Default)", value=time(9, 0), key="entry_time")
     
     entry_mode = c3.selectbox(
         "Entry Scope",
@@ -376,9 +376,9 @@ def data_entry_tab():
     )
 
     s_date_str = str(s_date)
-    s_time_str = s_time.strftime("%H:%M:%S")
+    default_time_str = default_time.strftime("%H:%M:%S")
 
-    # Determine target Aquaria IDs based on user scope
+    # Determine target Aquaria IDs
     if "Spot Check" in entry_mode:
         target_ids = [f"{d}C" for d in DEVICES]
     elif "Microplastics" in entry_mode:
@@ -390,31 +390,50 @@ def data_entry_tab():
 
     existing_df = load_sheet(s_date_str)
     
-    # Construct Grid Matrix filtered by target scope
-    grid = pd.DataFrame(index=target_ids, columns=MANUAL_PARAMS)
+    # Construct Grid Matrix with 'Sample Time' as column 1
+    grid_cols = ["Sample Time"] + MANUAL_PARAMS
+    grid = pd.DataFrame(index=target_ids, columns=grid_cols)
+    grid["Sample Time"] = default_time_str
+
     if not existing_df.empty:
         for _, r in existing_df.iterrows():
-            if r["aquarium_id"] in grid.index and r["parameter"] in grid.columns:
-                grid.loc[r["aquarium_id"], r["parameter"]] = r["value"]
+            aq_id = r["aquarium_id"]
+            if aq_id in grid.index:
+                # Set existing sample time if available
+                if pd.notna(r.get("sample_time")):
+                    grid.loc[aq_id, "Sample Time"] = str(r["sample_time"])
+                
+                # Set parameter value
+                if r["parameter"] in grid.columns:
+                    grid.loc[aq_id, r["parameter"]] = r["value"]
 
     st.write(f"Enter values directly into the table below ({len(target_ids)} aquaria shown):")
     edited_df = st.data_editor(grid, height=450, use_container_width=True)
 
     if st.button("Save Measurements", type="primary"):
         try:
-            # Delete existing records ONLY for the aquaria currently being saved
-            # This ensures saving spot checks or specific devices won't erase existing data for other aquaria
+            # Delete existing records for target scope aquaria on this date
             for aq_id in target_ids:
                 delete_rows("measurements", {"sample_date": f"eq.{s_date_str}", "aquarium_id": f"eq.{aq_id}"})
             
             rows_to_insert = []
             for aq_id in edited_df.index:
-                for param_name in edited_df.columns:
+                row_time = edited_df.loc[aq_id, "Sample Time"]
+                
+                # Standardize sample time string format
+                if pd.isna(row_time) or str(row_time).strip() == "":
+                    row_time_str = default_time_str
+                else:
+                    row_time_str = str(row_time).strip()
+                    if len(row_time_str) == 5: # HH:MM format
+                        row_time_str += ":00"
+
+                for param_name in MANUAL_PARAMS:
                     val = edited_df.loc[aq_id, param_name]
                     if pd.notna(val) and str(val).strip() != "":
                         rows_to_insert.append({
                             "sample_date": s_date_str,
-                            "sample_time": s_time_str,
+                            "sample_time": row_time_str,
                             "aquarium_id": aq_id,
                             "parameter": param_name,
                             "value": float(val),
@@ -460,11 +479,11 @@ def manual_tab():
             shape = MATERIAL_SHAPES.get(mat, "circle")
 
             fig.add_trace(go.Scatter(
-                x=m["sample_date"], y=m["value"], mode="lines+markers",
+                x=m["when"], y=m["value"], mode="lines+markers",
                 name=f"{aq} ({full_c})",
                 marker=dict(symbol=shape, size=8, color=color, line=dict(width=1, color="black")),
                 line=dict(color=color, width=1.2),
-                hovertemplate=f"<b>Aquarium {aq}</b><br>Content: {full_c}<br>Date: %{{x|%Y-%m-%d}}<br>{param}: %{{y}}<extra></extra>"
+                hovertemplate=f"<b>Aquarium {aq}</b><br>Content: {full_c}<br>Time: %{{x|%Y-%m-%d %H:%M}}<br>{param}: %{{y}}<extra></extra>"
             ))
         fig.update_layout(title=title, height=450, yaxis_title=param, legend=dict(orientation="h", y=-0.3))
         return fig
