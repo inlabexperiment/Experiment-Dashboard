@@ -5,7 +5,8 @@ Pages (sidebar): Dashboard | Enter data | Manual data | Sensor exclusions
 
 Needs, next to this file (in the repo's dashboard/ folder):  metadata.csv
     columns: Aquaria ID, Device Treatment, Contents
-Secrets: SUPABASE_URL, SUPABASE_SERVICE_KEY, APP_PASSWORD, DISPLAY_TZ (and optionally MANUAL_PARAMS)
+Secrets: SUPABASE_URL, SUPABASE_SERVICE_KEY, APP_PASSWORD (viewers), EDITOR_PASSWORD (data entry),
+         DISPLAY_TZ, and optionally HIDE_FROM_ENTRY / MANUAL_PARAMS
 """
 import hashlib
 import hmac
@@ -33,12 +34,18 @@ def secret(name, default=None):
 
 SUPABASE_URL = str(secret("SUPABASE_URL", "")).strip().rstrip("/")
 SERVICE_KEY = str(secret("SUPABASE_SERVICE_KEY", "")).strip()
-APP_PASSWORD = secret("APP_PASSWORD")
+APP_PASSWORD = secret("APP_PASSWORD")        # viewers: Dashboard + Manual data (read-only)
+EDITOR_PASSWORD = secret("EDITOR_PASSWORD")  # editors: everything, including data entry
 DISPLAY_TZ = str(secret("DISPLAY_TZ", "America/New_York"))
 
-DEFAULT_PARAMS = ["CO2 (ppm)", "DO (mg/L)", "SpC (uS/cm)", "Temperature (C)", "pH", "Turbidity/TDS"]
+DEFAULT_PARAMS = ["CO2 (ppm)", "DO (mg/L)", "SpC (field sensor, uS/cm)", "SpC (pocket pro, uS/cm)",
+                  "Salinity (ppt)", "TDS (ppm)", "Temperature (C)", "pH", "Turbidity (NTU)"]
 _params = secret("MANUAL_PARAMS")  # optional override, comma-separated
 MANUAL_PARAMS = [p.strip() for p in str(_params).split(",") if p.strip()] if _params else DEFAULT_PARAMS
+# Columns to hide from the data-entry table (they stay available for plots and for dates that already have values)
+_hidden = secret("HIDE_FROM_ENTRY")
+HIDDEN_ENTRY = {p.strip() for p in str(_hidden).split(",") if p.strip()} if _hidden else set()
+ENTRY_PARAMS = [p for p in MANUAL_PARAMS if p not in HIDDEN_ENTRY]
 
 DEVICES = list(range(1, 9))
 POSITIONS = list("ABCDEFGHIJ")
@@ -73,15 +80,29 @@ if not SUPABASE_URL or not SERVICE_KEY:
     st.error("Missing SUPABASE_URL / SUPABASE_SERVICE_KEY in the app's Secrets.")
     st.stop()
 
-if APP_PASSWORD:
-    if not st.session_state.get("authed"):
-        pw = st.text_input("Password", type="password")
-        if pw and hmac.compare_digest(pw.encode(), str(APP_PASSWORD).encode()):
-            st.session_state["authed"] = True
+def _matches(entered, expected):
+    return bool(expected) and hmac.compare_digest(entered.encode(), str(expected).encode())
+
+
+HAS_LOGIN = bool(APP_PASSWORD or EDITOR_PASSWORD)
+if "role" not in st.session_state:
+    st.session_state["role"] = None if HAS_LOGIN else "editor"  # no passwords set at all = open access
+
+if st.session_state["role"] is None:
+    st.title("Aquarium monitoring")
+    pw = st.text_input("Password", type="password")
+    if pw:
+        if _matches(pw, EDITOR_PASSWORD):
+            st.session_state["role"] = "editor"
             st.rerun()
-        elif pw:
+        elif _matches(pw, APP_PASSWORD):
+            st.session_state["role"] = "viewer"
+            st.rerun()
+        else:
             st.error("Incorrect password")
-        st.stop()
+    st.stop()
+
+IS_EDITOR = st.session_state["role"] == "editor"
 
 
 # ----------------------------------------------------------------------------
@@ -418,7 +439,15 @@ def set_devices(devs, pos):
 
 
 st.sidebar.title("Aquarium monitoring")
-page = st.sidebar.radio("Go to", ["Dashboard", "Enter data", "Manual data", "Sensor exclusions"], key="page")
+if HAS_LOGIN:
+    st.sidebar.caption(f"Signed in as {'editor' if IS_EDITOR else 'viewer'}")
+    if not IS_EDITOR and not EDITOR_PASSWORD:
+        st.sidebar.caption("Editing is off: no EDITOR_PASSWORD is set in the app's Secrets.")
+    if st.sidebar.button("Log out", use_container_width=True):
+        st.session_state.clear()
+        st.rerun()
+PAGES = ["Dashboard"] + (["Enter data"] if IS_EDITOR else []) + ["Manual data"] + (["Sensor exclusions"] if IS_EDITOR else [])
+page = st.sidebar.radio("Go to", PAGES, key="page")
 st.sidebar.markdown("---")
 st.session_state.setdefault("start_date", now_local_date() - timedelta(days=7))
 st.session_state.setdefault("end_date", now_local_date())
@@ -526,7 +555,13 @@ def dashboard_tab():
 # Page: Enter data
 # ----------------------------------------------------------------------------
 def entry_tab():
+    if not IS_EDITOR:
+        st.error("Editor access is required.")
+        return
     st.subheader("Enter a paper datasheet")
+    if HIDDEN_ENTRY:
+        st.caption(f"Hidden from this table: {', '.join(sorted(HIDDEN_ENTRY))} "
+                   "(still shown for dates that already have values).")
     if st.session_state.get("flash"):
         st.success(st.session_state.pop("flash"))
 
@@ -553,7 +588,8 @@ def entry_tab():
     chosen = {f"{d}{p}" for d in devs for p in poss} | set(extra)
     existing_ids = set(existing["aquarium_id"])
     ids = sorted(chosen | existing_ids, key=id_sort_key)
-    cols = MANUAL_PARAMS + sorted(set(existing["parameter"]) - set(MANUAL_PARAMS))
+    # Hidden columns still appear for dates that already hold values for them, so re-saving never deletes data
+    cols = ENTRY_PARAMS + sorted(set(existing["parameter"]) - set(ENTRY_PARAMS))
 
     base = pd.DataFrame({
         "aquarium_id": pd.Series(ids, dtype="object"),
@@ -643,22 +679,26 @@ def manual_tab():
     st.dataframe(view, use_container_width=True, hide_index=True)
     st.download_button("Download table (CSV)", view.to_csv(index=False).encode(), "manual_measurements.csv", "text/csv")
 
-    st.markdown("### Delete a single value")
-    st.caption("Use the id column above. (To fix a whole datasheet, use Enter data and re-save that date.)")
-    del_id = st.number_input("Record id", min_value=0, step=1, value=0)
-    if st.button("Delete record") and del_id > 0:
-        try:
-            delete_rows("measurements", {"id": f"eq.{int(del_id)}"})
-            clear_manual_caches()
-            st.rerun()
-        except RuntimeError as e:
-            st.error(str(e))
+    if IS_EDITOR:
+        st.markdown("### Delete a single value")
+        st.caption("Use the id column above. (To fix a whole datasheet, use Enter data and re-save that date.)")
+        del_id = st.number_input("Record id", min_value=0, step=1, value=0)
+        if st.button("Delete record") and del_id > 0:
+            try:
+                delete_rows("measurements", {"id": f"eq.{int(del_id)}"})
+                clear_manual_caches()
+                st.rerun()
+            except RuntimeError as e:
+                st.error(str(e))
 
 
 # ----------------------------------------------------------------------------
 # Page: Sensor exclusions
 # ----------------------------------------------------------------------------
 def exclusions_tab():
+    if not IS_EDITOR:
+        st.error("Editor access is required.")
+        return
     st.subheader("Sensor exclusions")
     st.caption("Readings from a sensor during an exclusion window are treated as missing (NA) on the plots. "
                "Raw data is never changed, so you can delete an exclusion at any time.")
