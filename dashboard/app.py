@@ -38,14 +38,21 @@ APP_PASSWORD = secret("APP_PASSWORD")        # viewers: Dashboard + Manual data 
 EDITOR_PASSWORD = secret("EDITOR_PASSWORD")  # editors: everything, including data entry
 DISPLAY_TZ = str(secret("DISPLAY_TZ", "America/New_York"))
 
-DEFAULT_PARAMS = ["CO2 (ppm)", "DO (mg/L)", "SpC (field sensor, uS/cm)", "SpC (pocket pro, uS/cm)",
-                  "Salinity (ppt)", "TDS (ppm)", "Temperature (C)", "pH", "Turbidity (NTU)"]
+DEFAULT_PARAMS = ["CO2 (ppm)", "DO (mg/L)", "SpC (field sensor)", "SpC (pocket pro)",
+                  "Salinity (ppt)", "TDS (ppm)", "Temperature (C)", "pH", "Turbidity"]
 _params = secret("MANUAL_PARAMS")  # optional override, comma-separated
 MANUAL_PARAMS = [p.strip() for p in str(_params).split(",") if p.strip()] if _params else DEFAULT_PARAMS
 # Columns to hide from the data-entry table (they stay available for plots and for dates that already have values)
 _hidden = secret("HIDE_FROM_ENTRY")
 HIDDEN_ENTRY = {p.strip() for p in str(_hidden).split(",") if p.strip()} if _hidden else set()
 ENTRY_PARAMS = [p for p in MANUAL_PARAMS if p not in HIDDEN_ENTRY]
+# Short column headers for the data-entry table (the grid can't wrap long headers). The full name is
+# shown when you hover the header, and the stored parameter names are unchanged. Edit freely.
+ENTRY_LABELS = {
+    "CO2 (ppm)": "CO2 ppm", "DO (mg/L)": "DO mg/L", "SpC (field sensor)": "SpC field",
+    "SpC (pocket pro)": "SpC pocket", "Salinity (ppt)": "Sal ppt", "TDS (ppm)": "TDS ppm",
+    "Temperature (C)": "Temp C", "pH": "pH", "Turbidity": "Turbidity",
+}
 
 DEVICES = list(range(1, 9))
 POSITIONS = list("ABCDEFGHIJ")
@@ -61,8 +68,14 @@ SENSORS.update({f"co2_{d}c": f"CO2 - device {d} (aquarium {d}C)" for d in CO2_DE
 EXPERIMENTS = {"Macroplastics": [5, 6, 7, 8], "Microplastics": [1, 2, 3, 4]}
 
 # Colour = treatment (names must match the "Device Treatment" column of metadata.csv)
-TREATMENT_COLORS = {"Ambient": "#1D3557", "High Temperature": "#E63946", "CO2 + High Temperature": "#8E44AD"}
+# Each experiment has its own pair: a warm colour for the heated treatment, a cool one for Ambient.
+# (Treatment names must match the "Device Treatment" column of metadata.csv.)
+EXPERIMENT_COLORS = {
+    "Microplastics": {"High Temperature": "#E65C00", "Ambient": "#007ACC"},
+    "Macroplastics": {"CO2 + High Temperature": "#C98400", "Ambient": "#873BF4"},
+}
 FALLBACK_COLOR = "#7f7f7f"
+OUTLINE_COLOR = "#8A8A8A"  # marker outline: neutral grey so it shows on both white and dark backgrounds
 # Marker shape = aquarium contents (names must match the "Contents" column)
 MATERIAL_SHAPES = {
     "PS": "circle", "PET": "diamond", "PE": "square", "Glass": "triangle-up", "Mixed MP": "hexagram",
@@ -356,8 +369,17 @@ def same_quantity(prefix, param):
 EPOCH = pd.Timestamp("1970-01-01")
 
 
-def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param, manual_df, avg_mode):
+def palette_for(devices):
+    for exp, devs in EXPERIMENTS.items():
+        if devices and devices[0] in devs:
+            return EXPERIMENT_COLORS.get(exp, {})
+    return {}
+
+
+def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param, manual_df, avg_mode,
+                 manual_only=False, connect=False):
     fig = go.Figure()
+    palette = palette_for(devices)
     sensor_devs = [d for d in devices if prefix == "temp" or d in CO2_DEVICES]
 
     # --- continuous sensor lines: colour = treatment ---
@@ -367,7 +389,7 @@ def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param
         for d in sensor_devs:
             by_treatment.setdefault(treat_of(f"{d}C"), []).append(d)
         for treat, devs in by_treatment.items():
-            color = TREATMENT_COLORS.get(treat, FALLBACK_COLOR)
+            color = palette.get(treat, FALLBACK_COLOR)
             if avg_mode:
                 s = with_gaps(indexed[[f"{prefix}_{d}c" for d in devs]].mean(axis=1), gap)
                 fig.add_trace(go.Scatter(
@@ -385,7 +407,7 @@ def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param
                     ))
 
     # --- manual points: colour = treatment, shape = contents; mean of replicate aquaria per day, bars = SD ---
-    same_axis = same_quantity(prefix, overlay_param)
+    same_axis = manual_only or same_quantity(prefix, overlay_param)  # manual-only plots use the main axis
     n_traces = 0
     if overlay_param and manual_df is not None and not manual_df.empty:
         sub = manual_df[manual_df["device"].isin(devices)]
@@ -397,11 +419,12 @@ def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param
             agg["sd"] = agg["sd"].fillna(0.0)
             for (treat, mat), g in agg.groupby(["treatment", "material"]):
                 g = g.sort_values("when")
-                color = TREATMENT_COLORS.get(treat, FALLBACK_COLOR)
+                color = palette.get(treat, FALLBACK_COLOR)
                 shape = MATERIAL_SHAPES.get(mat, "x")
-                line = dict(color=color, width=2) if shape.endswith("-open") else dict(color="black", width=1)
+                line = dict(color=color, width=2) if shape.endswith("-open") else dict(color=OUTLINE_COLOR, width=1)
                 fig.add_trace(go.Scatter(
-                    x=g["when"], y=g["mean"], mode="markers", yaxis="y" if same_axis else "y2",
+                    x=g["when"], y=g["mean"], mode="lines+markers" if connect else "markers",
+                    yaxis="y" if same_axis else "y2", line=dict(color=color, width=1, dash="dot"),
                     name=f"{treat} - {mat}", legendgroup=treat,
                     error_y=dict(type="data", array=g["sd"].tolist(), visible=True,
                                  thickness=1.2, width=3, color=color),
@@ -477,7 +500,7 @@ if st.sidebar.button("Refresh data", use_container_width=True):
 # ----------------------------------------------------------------------------
 # Page: Dashboard
 # ----------------------------------------------------------------------------
-def dashboard_tab():
+def continuous_section():
     if META_PROBLEM:
         st.warning(f"Treatment / contents labels may be wrong: {META_PROBLEM}")
     try:
@@ -551,6 +574,45 @@ def dashboard_tab():
                 st.caption("Manual values share the main axis (same quantity as the sensor) so you can compare them directly.")
 
 
+def spot_check_section():
+    """Manual measurements on their own plots (no sensor data), with their own date range."""
+    st.markdown("---")
+    st.markdown("## Spot-check measurements (manual data only)")
+    c1, c2, c3 = st.columns(3)
+    param = c1.selectbox("Parameter", MANUAL_PARAMS, key="sp_param")
+    d_from = c2.date_input("From", value=now_local_date() - timedelta(days=90), key="sp_from")
+    d_to = c3.date_input("To", value=now_local_date(), key="sp_to")
+    if d_from > d_to:
+        st.error("'From' is after 'To'.")
+        return
+    try:
+        df = with_meta(load_manual(str(d_from), str(d_to), param))
+    except Exception as e:
+        st.error(f"Could not load manual data: {e}")
+        return
+    if df.empty:
+        st.info(f"No '{param}' measurements between {d_from} and {d_to}.")
+        return
+    contents = sorted(df["material"].unique())
+    c4, c5 = st.columns([3, 1])
+    shown = c4.multiselect("Aquarium contents shown", contents, default=contents, key="sp_contents")
+    connect = c5.checkbox("Connect points with lines", value=True, key="sp_connect")
+    df = df[df["material"].isin(shown)]
+    st.caption("Independent of the sidebar dates. Colour = treatment, shape = contents; each point is the mean of the "
+               "replicate aquaria (same treatment + contents) measured that day, error bars = SD.")
+    x_range = [pd.Timestamp(d_from), pd.Timestamp(d_to) + pd.Timedelta(days=1)]
+    for exp, devs in EXPERIMENTS.items():
+        fig, _, _ = build_figure(
+            pd.DataFrame(), "temp", devs, x_range, pd.Timedelta(hours=1), param, f"{exp} - {param}",
+            param, df, False, manual_only=True, connect=connect)
+        st.plotly_chart(fig, use_container_width=True)
+
+
+def dashboard_tab():
+    continuous_section()
+    spot_check_section()
+
+
 # ----------------------------------------------------------------------------
 # Page: Enter data
 # ----------------------------------------------------------------------------
@@ -609,12 +671,12 @@ def entry_tab():
         st.caption(f"{len(existing_ids)} aquaria already saved for {sample_date}. They are shown below; "
                    "saving replaces everything for this date with what is in the table.")
     sig = hashlib.md5(("|".join(ids) + str(sample_date) + "|".join(cols)).encode()).hexdigest()[:10]
-    cfg = {"aquarium_id": st.column_config.SelectboxColumn("Aquarium", options=ALL_IDS, required=True)}
+    cfg = {"aquarium_id": st.column_config.SelectboxColumn("Aquarium", options=ALL_IDS, required=True, width="small")}
     cfg["Time"] = st.column_config.TextColumn(
-        "Time", max_chars=8,
+        "Time", max_chars=8, width="small",
         help="e.g. 13:45 or 1:45 PM. Times typed without AM/PM are read as 24-hour.")
     for p in cols:
-        cfg[p] = st.column_config.NumberColumn(p, format="%g")
+        cfg[p] = st.column_config.NumberColumn(ENTRY_LABELS.get(p, p), help=p, format="%g")
     edited = st.data_editor(
         base, key=f"sheet_{sig}_{st.session_state.get('save_n', 0)}", num_rows="dynamic",
         hide_index=True, use_container_width=True, column_config=cfg,
