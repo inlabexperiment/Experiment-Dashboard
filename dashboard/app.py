@@ -488,7 +488,7 @@ if HAS_LOGIN:
 PAGES = ["Dashboard"] + (["Enter data"] if IS_EDITOR else []) + ["Manual data"] + (["Sensor exclusions"] if IS_EDITOR else [])
 page = st.sidebar.radio("Go to", PAGES, key="page")
 st.sidebar.markdown("---")
-st.session_state.setdefault("start_date", now_local_date() - timedelta(days=7))
+st.session_state.setdefault("start_date", now_local_date() - timedelta(days=29))
 st.session_state.setdefault("end_date", now_local_date())
 start_d = st.sidebar.date_input("Start date", key="start_date")
 end_d = st.sidebar.date_input("End date", key="end_date")
@@ -591,32 +591,30 @@ def continuous_section():
 
 
 def spot_check_section():
-    """Manual measurements on their own plots (no sensor data), with their own date range."""
+    """Manual measurements on their own plots (no sensor data), using the sidebar date range."""
     st.markdown("---")
-    st.markdown("## Spot-check measurements (manual data only)")
-    c1, c2, c3 = st.columns(3)
+    st.markdown("## Manual measurements")
+    c1, _ = st.columns(3)
     param = c1.selectbox("Parameter", MANUAL_PARAMS, key="sp_param")
-    d_from = c2.date_input("From", value=now_local_date() - timedelta(days=90), key="sp_from")
-    d_to = c3.date_input("To", value=now_local_date(), key="sp_to")
-    if d_from > d_to:
-        st.error("'From' is after 'To'.")
+    if start_d > end_d:
+        st.error("Start date is after end date.")
         return
     try:
-        df = with_meta(load_manual(str(d_from), str(d_to), param))
+        df = with_meta(load_manual(str(start_d), str(end_d), param))
     except Exception as e:
         st.error(f"Could not load manual data: {e}")
         return
     if df.empty:
-        st.info(f"No '{param}' measurements between {d_from} and {d_to}.")
+        st.info(f"No '{param}' measurements between {start_d} and {end_d} (change the dates in the sidebar).")
         return
     contents = sorted(df["material"].unique())
     c4, c5 = st.columns([3, 1])
     shown = c4.multiselect("Aquarium contents shown", contents, default=contents, key="sp_contents")
     connect = c5.checkbox("Connect points with lines", value=True, key="sp_connect")
     df = df[df["material"].isin(shown)]
-    st.caption("Independent of the sidebar dates. Colour = treatment, shape = contents; each point is the mean of the "
+    st.caption("Uses the sidebar dates. Colour = treatment, shape = contents; each point is the mean of the "
                "replicate aquaria (same treatment + contents) measured that day, error bars = SD.")
-    x_range = [pd.Timestamp(d_from), pd.Timestamp(d_to) + pd.Timedelta(days=1)]
+    x_range = [pd.Timestamp(start_d), pd.Timestamp(end_d) + pd.Timedelta(days=1)]
     for exp, devs in EXPERIMENTS.items():
         fig, _, _ = build_figure(
             pd.DataFrame(), "temp", devs, x_range, pd.Timedelta(hours=1), param, f"{exp} - {param}",
