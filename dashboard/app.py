@@ -39,8 +39,11 @@ EDITOR_PASSWORD = secret("EDITOR_PASSWORD")  # editors: everything, including da
 DISPLAY_TZ = str(secret("DISPLAY_TZ", "America/New_York"))
 
 # These must match the "parameter" values stored in the Supabase measurements table exactly.
-DEFAULT_PARAMS = ["CO2 (ppm)", "DO (mg/L)", "SpC (field sensor, uS/cm)", "SpC (pocket pro, uS/cm)",
+DEFAULT_PARAMS = ["CO2 (ppm)", "DO (mg/L)", "SpC (pocket pro, uS/cm)",
                   "Salinity (ppt)", "TDS (ppm)", "Temperature (C)", "pH", "Turbidity (NTU)"]
+# No longer measured: not offered for data entry or in the plot dropdowns. Old values stay in the database
+# (shown on the Manual data page, and on Enter data for dates that already hold them so re-saving never deletes them).
+RETIRED_PARAMS = {"SpC (field sensor, uS/cm)"}
 
 
 def split_list(text):
@@ -328,10 +331,12 @@ def with_meta(df):
 
 @st.cache_data(ttl=600, show_spinner=False)
 def load_sheet(sample_date_str):
-    q = [("select", "aquarium_id,parameter,value,sample_time"), ("sample_date", f"eq.{sample_date_str}")]
+    q = [("select", "aquarium_id,parameter,value,sample_time,notes"), ("sample_date", f"eq.{sample_date_str}")]
     df = pd.DataFrame(select_all("measurements", q))
     if df.empty:
-        return pd.DataFrame(columns=["aquarium_id", "parameter", "value", "sample_time"])
+        return pd.DataFrame(columns=["aquarium_id", "parameter", "value", "sample_time", "notes"])
+    if "notes" not in df:
+        df["notes"] = None
     return df
 
 
@@ -676,6 +681,12 @@ def entry_tab():
     for _, r in existing.iterrows():
         base.loc[base["aquarium_id"] == r["aquarium_id"], r["parameter"]] = r["value"]
     base[cols] = base[cols].astype("float64")
+    # One free-text note per aquarium (stored on each of that aquarium's rows for the date)
+    base["Notes"] = pd.Series([None] * len(ids), dtype="object")
+    notes = existing.dropna(subset=["notes"])
+    notes = notes[notes["notes"].astype(str).str.strip() != ""].groupby("aquarium_id")["notes"].first()
+    for aq, n in notes.items():
+        base.loc[base["aquarium_id"] == aq, "Notes"] = str(n)
 
     st.markdown("**2. Type the values** (Tab / Enter to move; leave blanks empty)")
     if existing_ids:
@@ -688,6 +699,9 @@ def entry_tab():
         help="e.g. 13:45 or 1:45 PM. Times typed without AM/PM are read as 24-hour.")
     for p in cols:
         cfg[p] = st.column_config.NumberColumn(ENTRY_LABELS.get(p, p), help=p, format="%g")
+    cfg["Notes"] = st.column_config.TextColumn(
+        "Notes", max_chars=500, width="large",
+        help="Optional comment about this aquarium on this date. Needs at least one value in the row to be saved.")
     edited = st.data_editor(
         base, key=f"sheet_{sig}_{st.session_state.get('save_n', 0)}", num_rows="dynamic",
         hide_index=True, use_container_width=True, column_config=cfg,
@@ -711,9 +725,16 @@ def entry_tab():
             except ValueError:
                 errors.append(f"Can't read the time '{r['Time']}' for {aq} (use e.g. 13:45 or 1:45 PM).")
                 t = None
+            note = r["Notes"]
+            note = None if pd.isna(note) or not str(note).strip() else str(note).strip()
+            n_before = len(rows)
             for p in cols:
                 if pd.notna(r[p]):
-                    rows.append({"aquarium_id": aq, "parameter": p, "value": float(r[p]), "sample_time": t})
+                    rows.append({"aquarium_id": aq, "parameter": p, "value": float(r[p]),
+                                 "sample_time": t, "notes": note})
+            if note and len(rows) == n_before:
+                errors.append(f"Aquarium {aq} has a note but no values, so the note can't be saved "
+                              "(add a value, or clear the note).")
         if errors:
             st.error(" ".join(sorted(set(errors))))
         elif not rows and not allow_empty:
@@ -734,18 +755,28 @@ def entry_tab():
 # ----------------------------------------------------------------------------
 def manual_tab():
     st.title("Manual measurements")
-    if start_d > end_d:
-        st.error("Start date is after end date.")
-        return
+    all_dates = st.checkbox("Show all dates (ignore the sidebar dates)", value=True)
+    if all_dates:
+        d_lo, d_hi = "1900-01-01", "2999-12-31"
+    else:
+        if start_d > end_d:
+            st.error("Start date is after end date.")
+            return
+        d_lo, d_hi = str(start_d), str(end_d)
     try:
-        df = with_meta(load_manual(str(start_d), str(end_d)))
+        df = with_meta(load_manual(d_lo, d_hi))
     except Exception as e:
         st.error(f"Could not load data: {e}")
         return
     if df.empty:
         st.info("No manual measurements in this date range (set the dates in the sidebar).")
         return
-    params = st.multiselect("Parameters", sorted(df["parameter"].unique()), default=sorted(df["parameter"].unique()))
+    found = sorted(df["parameter"].unique())
+    params = st.multiselect("Parameters", found, default=[p for p in found if p not in RETIRED_PARAMS])
+    retired_here = [p for p in found if p in RETIRED_PARAMS]
+    if retired_here:
+        st.caption(f"No longer measured, so not selected by default: {', '.join(retired_here)}. "
+                   "Add it above to see or download those older values.")
     view = df[df["parameter"].isin(params)].copy()
     view["sample_date"] = view["sample_date"].dt.date
     view = view[["id", "sample_date", "sample_time", "aquarium_id", "treatment", "material", "parameter", "value", "notes"]]
