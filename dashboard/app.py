@@ -594,7 +594,7 @@ def spot_check_section():
     """Manual measurements on their own plots (no sensor data), using the sidebar date range."""
     st.markdown("---")
     st.markdown("## Manual measurements")
-    c1, _ = st.columns(3)
+    c1, _, _ = st.columns(3)
     param = c1.selectbox("Parameter", MANUAL_PARAMS, key="sp_param")
     if start_d > end_d:
         st.error("Start date is after end date.")
