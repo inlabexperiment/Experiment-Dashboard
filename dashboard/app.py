@@ -38,20 +38,31 @@ APP_PASSWORD = secret("APP_PASSWORD")        # viewers: Dashboard + Manual data 
 EDITOR_PASSWORD = secret("EDITOR_PASSWORD")  # editors: everything, including data entry
 DISPLAY_TZ = str(secret("DISPLAY_TZ", "America/New_York"))
 
-DEFAULT_PARAMS = ["CO2 (ppm)", "DO (mg/L)", "SpC (field sensor)", "SpC (pocket pro)",
-                  "Salinity (ppt)", "TDS (ppm)", "Temperature (C)", "pH", "Turbidity"]
-_params = secret("MANUAL_PARAMS")  # optional override, comma-separated
-MANUAL_PARAMS = [p.strip() for p in str(_params).split(",") if p.strip()] if _params else DEFAULT_PARAMS
+# These must match the "parameter" values stored in the Supabase measurements table exactly.
+DEFAULT_PARAMS = ["CO2 (ppm)", "DO (mg/L)", "SpC (field sensor, uS/cm)", "SpC (pocket pro, uS/cm)",
+                  "Salinity (ppt)", "TDS (ppm)", "Temperature (C)", "pH", "Turbidity (NTU)"]
+
+
+def split_list(text):
+    """Split an optional secret into a list. Parameter names can contain commas (e.g. 'SpC (field sensor,
+    uS/cm)'), so use semicolons as separators whenever the text has any; otherwise fall back to commas."""
+    text = str(text)
+    sep = ";" if ";" in text else ","
+    return [p.strip() for p in text.split(sep) if p.strip()]
+
+
+_params = secret("MANUAL_PARAMS")  # optional override, semicolon-separated (names may contain commas)
+MANUAL_PARAMS = split_list(_params) if _params else DEFAULT_PARAMS
 # Columns to hide from the data-entry table (they stay available for plots and for dates that already have values)
-_hidden = secret("HIDE_FROM_ENTRY")
-HIDDEN_ENTRY = {p.strip() for p in str(_hidden).split(",") if p.strip()} if _hidden else set()
+_hidden = secret("HIDE_FROM_ENTRY")  # optional, semicolon-separated
+HIDDEN_ENTRY = set(split_list(_hidden)) if _hidden else set()
 ENTRY_PARAMS = [p for p in MANUAL_PARAMS if p not in HIDDEN_ENTRY]
 # Short column headers for the data-entry table (the grid can't wrap long headers). The full name is
 # shown when you hover the header, and the stored parameter names are unchanged. Edit freely.
 ENTRY_LABELS = {
-    "CO2 (ppm)": "CO2 ppm", "DO (mg/L)": "DO mg/L", "SpC (field sensor)": "SpC field",
-    "SpC (pocket pro)": "SpC pocket", "Salinity (ppt)": "Sal ppt", "TDS (ppm)": "TDS ppm",
-    "Temperature (C)": "Temp C", "pH": "pH", "Turbidity": "Turbidity",
+    "CO2 (ppm)": "CO2 ppm", "DO (mg/L)": "DO mg/L", "SpC (field sensor, uS/cm)": "SpC field",
+    "SpC (pocket pro, uS/cm)": "SpC pocket", "Salinity (ppt)": "Sal ppt", "TDS (ppm)": "TDS ppm",
+    "Temperature (C)": "Temp C", "pH": "pH", "Turbidity (NTU)": "Turbidity NTU",
 }
 
 DEVICES = list(range(1, 9))
