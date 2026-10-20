@@ -44,6 +44,9 @@ DEFAULT_PARAMS = ["CO2 (ppm)", "DO (mg/L)", "SpC (pocket pro, uS/cm)",
 # No longer measured: not offered for data entry or in the plot dropdowns. Old values stay in the database
 # (shown on the Manual data page, and on Enter data for dates that already hold them so re-saving never deletes them).
 RETIRED_PARAMS = {"SpC (field sensor, uS/cm)"}
+# Specific conductance was measured with two instruments over time; the Manual measurements plot can show them as one series.
+SPC_PARAMS = ["SpC (field sensor, uS/cm)", "SpC (pocket pro, uS/cm)"]
+SPC_COMBINED = "SpC, both instruments combined (uS/cm)"
 
 
 def split_list(text):
@@ -595,12 +598,37 @@ def spot_check_section():
     st.markdown("---")
     st.markdown("## Manual measurements")
     c1, _, _ = st.columns(3)
-    param = c1.selectbox("Parameter", MANUAL_PARAMS, key="sp_param")
+    options = list(MANUAL_PARAMS)
+    if SPC_COMBINED not in options:
+        options.insert(0, SPC_COMBINED)
+    options += [p for p in sorted(RETIRED_PARAMS) if p not in options]  # older parameters, for looking back
+    param = c1.selectbox("Parameter", options, key="sp_param")
     if start_d > end_d:
         st.error("Start date is after end date.")
         return
+    spc_note = None
     try:
-        df = with_meta(load_manual(str(start_d), str(end_d), param))
+        if param == SPC_COMBINED:
+            parts = [load_manual(str(start_d), str(end_d), p) for p in SPC_PARAMS]
+            raw = pd.concat([x for x in parts if not x.empty], ignore_index=True) if any(not x.empty for x in parts) \
+                else pd.DataFrame(columns=MANUAL_COLS)
+            if raw.empty:
+                df = raw
+            else:
+                key = ["sample_date", "aquarium_id"]
+                n_inst = raw.groupby(key)["parameter"].nunique()
+                both_dates = sorted({d.strftime("%Y-%m-%d") for d, _ in n_inst[n_inst > 1].index})
+                # one value per aquarium per date: the average of the instruments when both were used
+                df = (raw.sort_values(key + ["parameter"]).groupby(key, as_index=False)
+                      .agg(id=("id", "first"), sample_time=("sample_time", "first"), when=("when", "first"),
+                           value=("value", "mean"), notes=("notes", "first")))
+                df["parameter"] = SPC_COMBINED
+                if both_dates:
+                    spc_note = ("Both instruments were used on " + ", ".join(both_dates) +
+                                "; on those dates each aquarium's value is the average of the two readings.")
+            df = with_meta(df) if not df.empty else df
+        else:
+            df = with_meta(load_manual(str(start_d), str(end_d), param))
     except Exception as e:
         st.error(f"Could not load manual data: {e}")
         return
@@ -614,6 +642,8 @@ def spot_check_section():
     df = df[df["material"].isin(shown)]
     st.caption("Uses the sidebar dates. Colour = treatment, shape = contents; each point is the mean of the "
                "replicate aquaria (same treatment + contents) measured that day, error bars = SD.")
+    if spc_note:
+        st.caption(spc_note)
     x_range = [pd.Timestamp(start_d), pd.Timestamp(end_d) + pd.Timedelta(days=1)]
     for exp, devs in EXPERIMENTS.items():
         fig, _, _ = build_figure(
