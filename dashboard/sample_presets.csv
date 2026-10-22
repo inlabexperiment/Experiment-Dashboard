@@ -1,0 +1,12 @@
+Preset,Experiment,Mode,Contents
+Devices 1-4 Plastics Only,Microplastics,preset,PS; PET; PE; Mixed MP
+Devices 1-4 Plastics + Water Only,Microplastics,preset,PS; Water; PET; PE; Mixed MP
+Devices 1-4 Plastics + Water + Glass,Microplastics,preset,PS; Water; PET; PE; Mixed MP; Glass
+Devices 1-4 All Aquaria,Microplastics,preset,PS; Water; Monitoring; PET; PE; Mixed MP; Glass
+Devices 5-8 Plastics Only,Macroplastics,preset,PP; CA; PS; Mixed
+Devices 5-8 Plastics + Water Only,Macroplastics,preset,PP; CA; PS; Mixed; Water
+Devices 5-8 Plastics + Water + Wood,Macroplastics,preset,PP; CA; PS; Mixed; Water; Wood
+Devices 5-8 All Aquaria,Macroplastics,preset,PP; CA; PS; Mixed; Water; Wood; Monitoring
+Other (Devices 1-4),Microplastics,manual,
+Other (Devices 5-8),Macroplastics,manual,
+Other (External),,external,
