@@ -1,16 +1,20 @@
 """
 Aquarium monitoring dashboard (Streamlit + Supabase)
 
-Pages (sidebar): Dashboard | Enter data | Manual data | Sensor exclusions
+Pages (sidebar): Dashboard | Enter data | Manual data | Samples | Sensor exclusions
 
-Needs, next to this file (in the repo's dashboard/ folder):  metadata.csv
-    columns: Aquaria ID, Device Treatment, Contents
+Needs, next to this file (in the repo's dashboard/ folder):
+    metadata.csv           columns: Aquaria ID, Device Treatment, Contents, Replicate (Replicate is used by the Samples page)
+    sample_analytes.csv    analytes that can be collected, per experiment (Samples page)
+    sample_presets.csv     the "what was sampled" choices (Samples page)
+    storage_locations.csv  the storage location dropdown (Samples page)
 Secrets: SUPABASE_URL, SUPABASE_SERVICE_KEY, APP_PASSWORD (viewers), EDITOR_PASSWORD (data entry),
          DISPLAY_TZ, and optionally HIDE_FROM_ENTRY / MANUAL_PARAMS
 """
 import hashlib
 import hmac
-from datetime import datetime, time, timedelta
+import re
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -153,9 +157,11 @@ def read_metadata(path, mtime):  # mtime is only here so the cache refreshes whe
     missing = [c for c in need if c not in df.columns]
     if missing:
         raise ValueError(f"missing column(s): {', '.join(missing)}")
-    df = df[need].fillna("Unknown").apply(lambda s: s.str.strip())
+    keep = need + (["Replicate"] if "Replicate" in df.columns else [])
+    df = df[keep].fillna("Unknown").apply(lambda s: s.str.strip())
     df["Aquaria ID"] = df["Aquaria ID"].str.upper()
-    return {r["Aquaria ID"]: {"treatment": r["Device Treatment"], "material": r["Contents"]}
+    return {r["Aquaria ID"]: {"treatment": r["Device Treatment"], "material": r["Contents"],
+                              "replicate": r.get("Replicate", "")}
             for _, r in df.iterrows()}
 
 
@@ -179,6 +185,10 @@ def treat_of(aq):
 
 def mat_of(aq):
     return META.get(aq, {}).get("material", "Unknown")
+
+
+def rep_of(aq):
+    return META.get(aq, {}).get("replicate", "")
 
 
 # ----------------------------------------------------------------------------
@@ -488,7 +498,7 @@ if HAS_LOGIN:
     if st.sidebar.button("Log out", use_container_width=True):
         st.session_state.clear()
         st.rerun()
-PAGES = ["Dashboard"] + (["Enter data"] if IS_EDITOR else []) + ["Manual data"] + (["Sensor exclusions"] if IS_EDITOR else [])
+PAGES = ["Dashboard"] + (["Enter data"] if IS_EDITOR else []) + ["Manual data", "Samples"] + (["Sensor exclusions"] if IS_EDITOR else [])
 page = st.sidebar.radio("Go to", PAGES, key="page")
 st.sidebar.markdown("---")
 st.session_state.setdefault("start_date", now_local_date() - timedelta(days=29))
@@ -825,6 +835,418 @@ def manual_tab():
 
 
 # ----------------------------------------------------------------------------
+# Page: Samples (physical sample tracking)
+# ----------------------------------------------------------------------------
+# Day 0 of each experiment. Timepoints come from the collection date: T+028d = 28 days after T0, T-014d = 14 days
+# before. If an experiment's T0 moves, change its date here BEFORE logging samples for it (IDs include the timepoint).
+T0_DATES = {"Macroplastics": date(2026, 10, 6), "Microplastics": date(2026, 10, 30)}  # micro T0 is still planned
+EXP_CODES = {"Macroplastics": "MAC", "Microplastics": "MIC"}
+# Treatment codes used in sample IDs (devices 1-2 = TEMP, 3-4 = AMBI, 5-6 = TCO2, 7-8 = AMBI)
+TREATMENT_CODES = {"Ambient": "AMBI", "High Temperature": "TEMP", "CO2 + High Temperature": "TCO2"}
+TYPE_LETTERS = {"Water": "W", "Sediment": "S", "Swatch": "P"}
+# Samples that do not come from an aquarium: source -> (sample type, text used in the sample ID)
+EXTERNAL_SOURCES = {"Input water": ("Water", "InputWater"), "Input sediment": ("Sediment", "InputSediment"),
+                    "Replenishment water": ("Water", "ReplenishWater")}
+SAMPLE_COLS = ["id", "sample_id", "collection_date", "timepoint", "experiment", "aquarium_id", "treatment", "contents",
+               "replicate", "sample_type", "analyte", "processing", "storage_requirement", "storage_location",
+               "storage_detail", "date_processed", "processed_by", "notes"]
+EDIT_COLS = ["storage_location", "storage_detail", "date_processed", "processed_by", "notes"]
+
+
+def find_ref(name):
+    return next((p for p in (APP_DIR / name, APP_DIR.parent / name, Path(name)) if p.exists()), None)
+
+
+@st.cache_data(show_spinner=False)
+def read_ref(path, mtime):  # mtime only makes the cache refresh when the file changes
+    df = pd.read_csv(path, encoding="utf-8-sig", dtype=str, keep_default_na=False)
+    df.columns = [c.strip() for c in df.columns]
+    return df.apply(lambda s: s.str.strip())
+
+
+def load_sample_refs():
+    out = {}
+    for key, fname in (("analytes", "sample_analytes.csv"), ("presets", "sample_presets.csv"),
+                       ("storage", "storage_locations.csv")):
+        p = find_ref(fname)
+        if p is None:
+            raise FileNotFoundError(f"{fname} was not found next to app.py")
+        out[key] = read_ref(str(p), p.stat().st_mtime)
+    return out
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def load_samples():
+    rows = select_all("samples", [("select", "*"), ("order", "collection_date.desc,id.asc")])
+    df = pd.DataFrame(rows)
+    for c in SAMPLE_COLS:
+        if c not in df:
+            df[c] = None
+    df = df[SAMPLE_COLS].copy()
+    for c in ("collection_date", "date_processed"):
+        conv = pd.to_datetime(df[c], errors="coerce")
+        df[c] = [d.date() if pd.notna(d) else None for d in conv]
+    return df
+
+
+def insert_samples(rows, chunk=500):
+    """Insert new samples; ones whose sample_id already exists are skipped. Returns how many were added."""
+    added = 0
+    for i in range(0, len(rows), chunk):
+        r = requests.post(
+            f"{SUPABASE_URL}/rest/v1/samples", params={"on_conflict": "sample_id"},
+            headers=_headers({"Content-Type": "application/json",
+                              "Prefer": "resolution=ignore-duplicates,return=representation"}),
+            json=rows[i:i + chunk], timeout=120)
+        added += len(_check(r).json())
+    return added
+
+
+def device_of(aq):
+    return int("".join(ch for ch in str(aq) if ch.isdigit()) or 0)
+
+
+def aq_label(aq):
+    return f"{aq} · {treat_of(aq)} · {mat_of(aq)} · {rep_of(aq)}"
+
+
+def timepoint_label(collected, t0):
+    n = (collected - t0).days
+    return f"T{'+' if n >= 0 else '-'}{abs(n):03d}d"
+
+
+def storage_warning(requirement, location):
+    """Soft check: does the chosen location match the analyte's storage requirement? Returns text or None."""
+    if not requirement or not location:
+        return None
+    r, loc = requirement.lower(), location.lower()
+    kind = ("-80" if "-80" in loc else "freezer" if "freezer" in loc else "fridge" if "fridge" in loc
+            else "room" if "room temp" in loc else None)
+    if kind is None:
+        return None
+    if r.startswith("freeze -80"):
+        ok = kind == "-80"
+    elif r.startswith("freeze") and "extract" not in r:
+        ok = kind in ("-80", "freezer")
+    elif r.startswith("refrigerate"):
+        ok = kind == "fridge"
+    else:
+        return None
+    return None if ok else f"requires '{requirement}' but is set to '{location}'"
+
+
+def build_units(mode, chosen, source, n_rep):
+    """The things sampled: aquaria (from metadata.csv) or external sources (replicate numbers)."""
+    units = []
+    if mode == "external":
+        ccode = EXTERNAL_SOURCES[source][1]
+        for i in range(1, n_rep + 1):
+            units.append({"aquarium_id": None, "treatment": None, "contents": source, "replicate": f"R{i}",
+                          "tcode": "EXT", "ccode": ccode})
+    else:
+        for a in chosen:
+            t = treat_of(a)
+            units.append({"aquarium_id": a, "treatment": t, "contents": mat_of(a), "replicate": rep_of(a),
+                          "tcode": TREATMENT_CODES.get(t) or re.sub(r"[^A-Za-z0-9]", "", t).upper()[:6],
+                          "ccode": re.sub(r"[^A-Za-z0-9]", "", mat_of(a))})
+    return units
+
+
+def check_units(units):
+    """Replicate numbers must identify an aquarium within treatment + contents. Returns a list of problems."""
+    problems, seen = [], {}
+    for u in units:
+        if u["aquarium_id"] is None:
+            continue
+        if not re.fullmatch(r"R\d+", u["replicate"] or ""):
+            problems.append(f"{u['aquarium_id']} has no valid replicate (R#) in metadata.csv.")
+            continue
+        seen.setdefault((u["treatment"], u["contents"], u["replicate"]), []).append(u["aquarium_id"])
+    for (t, c, r), aqs in seen.items():
+        if len(aqs) > 1:
+            problems.append(f"{' and '.join(aqs)} are both listed as {t} / {c} / {r} in metadata.csv, so their "
+                            "sample IDs would be identical. Correct the Replicate column and reboot the app.")
+    return problems
+
+
+def build_sample_rows(exp, collected, units, analytes, notes, storage):
+    tp = timepoint_label(collected, T0_DATES[exp])
+    rows = []
+    for u in units:
+        for _, a in analytes.iterrows():
+            stype = a["Sample Type"]
+            loc, detail = storage.get((a["Analyte"], stype), (None, None))
+            sid = "_".join([collected.strftime("%y%m%d"), tp, EXP_CODES.get(exp, exp[:3].upper()), u["tcode"],
+                            u["ccode"], u["replicate"], TYPE_LETTERS.get(stype, stype[:1].upper()), a["Code"]])
+            rows.append({
+                "sample_id": sid, "collection_date": collected.isoformat(), "timepoint": tp, "experiment": exp,
+                "aquarium_id": u["aquarium_id"], "treatment": u["treatment"], "contents": u["contents"],
+                "replicate": u["replicate"], "sample_type": stype, "analyte": a["Analyte"],
+                "processing": a["Sample Treatment"] or None, "storage_requirement": a["Storage Requirement"] or None,
+                "storage_location": loc or None, "storage_detail": detail or None, "notes": notes or None,
+            })
+    return rows
+
+
+def set_analytes(labels):
+    st.session_state["smp_analytes"] = labels
+
+
+def log_collection(refs):
+    presets, analytes_all = refs["presets"], refs["analytes"]
+    storage = refs["storage"]["Location"].tolist()
+    if META_PROBLEM:
+        st.warning(f"metadata.csv: {META_PROBLEM}")
+
+    c1, c2 = st.columns([2, 1])
+    preset_name = c1.selectbox("What was sampled?", presets["Preset"].tolist(), key="smp_preset")
+    preset = presets[presets["Preset"] == preset_name].iloc[0]
+    mode, exp, source, n_rep = preset["Mode"], preset["Experiment"], None, 3
+    collected = c2.date_input("Date collected", value=now_local_date(), key="smp_date")
+
+    if mode == "external":
+        e1, e2, e3 = st.columns(3)
+        exp = e1.selectbox("Experiment", list(EXPERIMENTS), key="smp_ext_exp")
+        source = e2.selectbox("Source", list(EXTERNAL_SOURCES), key="smp_ext_src")
+        n_rep = int(e3.number_input("Number of replicates", min_value=1, max_value=12, value=3, key="smp_ext_n"))
+        chosen = []
+    else:
+        pool = sorted([a for a in ALL_IDS if device_of(a) in EXPERIMENTS[exp]], key=id_sort_key)
+        if mode == "preset":
+            wanted = {x.strip() for x in preset["Contents"].split(";") if x.strip()}
+            default = [a for a in pool if mat_of(a) in wanted]
+            label = "Aquaria (remove any that were not sampled)"
+        else:
+            default, label = [], "Aquaria sampled (type to search, e.g. 'PS' or '3B')"
+        chosen = st.multiselect(label, pool, default=default, format_func=aq_label, key=f"smp_aq_{preset_name}")
+
+    t0 = T0_DATES.get(exp)
+    if t0 is None:
+        st.error(f"No T0 date is set for {exp} (T0_DATES in app.py).")
+        return
+    tp = timepoint_label(collected, t0)
+    st.caption(f"Timepoint **{tp}** (T0 for {exp} = {t0}).")
+
+    pool_an = analytes_all[analytes_all["Experiment"] == exp]
+    if mode == "external":
+        pool_an = pool_an[pool_an["Sample Type"] == EXTERNAL_SOURCES[source][0]]
+    labels = {f"{r['Analyte']} ({r['Sample Type']})": i for i, r in pool_an.iterrows()}
+    st.session_state["smp_analytes"] = [x for x in st.session_state.get("smp_analytes", []) if x in labels]
+    types = list(dict.fromkeys(pool_an["Sample Type"]))
+    bc = st.columns(len(types) + 1)
+    for col, t in zip(bc, types):
+        col.button(f"All {t.lower()}", key=f"smp_all_{t}", use_container_width=True, on_click=set_analytes,
+                   args=([k for k in labels if k.endswith(f"({t})")],))
+    bc[-1].button("Clear", key="smp_clear", use_container_width=True, on_click=set_analytes, args=([],))
+    picked = st.multiselect("Analytes collected", list(labels), key="smp_analytes")
+    notes = st.text_input("Notes for all of these samples (optional)", key="smp_notes")
+
+    units = build_units(mode, chosen, source, n_rep)
+    if not units or not picked:
+        st.info("Choose the aquaria (or source) and at least one analyte to see what will be created.")
+        return
+    problems = check_units(units)
+    for msg in problems:
+        st.error(msg)
+    if problems:
+        return
+    sel = pool_an.loc[[labels[k] for k in picked]]
+
+    preview = build_sample_rows(exp, collected, units, sel, notes, {})
+    try:
+        have = {r["sample_id"] for r in select_all(
+            "samples", [("select", "sample_id"), ("collection_date", f"eq.{collected.isoformat()}")])}
+    except Exception as e:
+        st.error(f"Could not check existing samples: {e}")
+        return
+    n_new = sum(1 for r in preview if r["sample_id"] not in have)
+    unit_word = "aquaria" if mode != "external" else "replicates"
+    st.markdown(f"**{len(units)} {unit_word} × {len(sel)} analytes = {len(preview)} samples**"
+                + (f" ({len(preview) - n_new} already logged, they will be skipped)" if n_new != len(preview) else ""))
+    st.caption("Example ID: " + preview[0]["sample_id"])
+
+    st.markdown("**Where are they stored?** (optional - you can also fill this in later from the Sample list)")
+    store_df = pd.DataFrame({
+        "Analyte": list(picked),
+        "Storage requirement": [r["Storage Requirement"] for _, r in sel.iterrows()],
+        "Storage location": pd.Series([None] * len(sel), dtype="object"),
+        "Storage detail (shelf / box)": [""] * len(sel),
+    })
+    key = "smp_store_" + hashlib.md5(("|".join(picked) + preset_name).encode()).hexdigest()[:8]
+    edited = st.data_editor(
+        store_df, key=key, hide_index=True, use_container_width=True,
+        disabled=["Analyte", "Storage requirement"],
+        column_config={"Storage location": st.column_config.SelectboxColumn("Storage location", options=storage),
+                       "Storage detail (shelf / box)": st.column_config.TextColumn("Storage detail (shelf / box)")})
+    store_map = {}
+    for (_, a), (_, e) in zip(sel.iterrows(), edited.iterrows()):
+        loc = e["Storage location"] if pd.notna(e["Storage location"]) else None
+        det = str(e["Storage detail (shelf / box)"]).strip() or None
+        store_map[(a["Analyte"], a["Sample Type"])] = (loc, det)
+        w = storage_warning(a["Storage Requirement"], loc)
+        if w:
+            st.warning(f"{a['Analyte']} ({a['Sample Type']}) {w}.")
+
+    if st.button(f"Create {n_new} samples", type="primary", disabled=n_new == 0):
+        try:
+            added = insert_samples(build_sample_rows(exp, collected, units, sel, notes, store_map))
+            load_samples.clear()
+            st.session_state["flash_smp"] = f"Created {added} samples for {collected}."
+            st.rerun()
+        except RuntimeError as e:
+            st.error(str(e))
+
+
+def _norm(v):
+    if v is None or (not isinstance(v, str) and pd.isna(v)):
+        return None
+    if isinstance(v, str):
+        return v.strip() or None
+    if isinstance(v, pd.Timestamp):
+        return v.date()
+    return v
+
+
+def sample_list(refs):
+    try:
+        df = load_samples()
+    except Exception as e:
+        st.error(f"Could not load samples: {e}")
+        return
+    if df.empty:
+        st.info("No samples have been logged yet." + (" Use 'Log a collection'." if IS_EDITOR else ""))
+        return
+    storage = refs["storage"]["Location"].tolist()
+
+    f = st.columns(4)
+    exp_sel = f[0].multiselect("Experiment", sorted(df["experiment"].unique()), key="sl_exp")
+    date_sel = f[1].multiselect("Collection date", sorted({str(x) for x in df["collection_date"]}, reverse=True),
+                                key="sl_date")
+    type_sel = f[2].multiselect("Sample type", sorted(df["sample_type"].unique()), key="sl_type")
+    an_sel = f[3].multiselect("Analyte", sorted(df["analyte"].unique()), key="sl_analyte")
+    g = st.columns([1, 1, 2])
+    no_store = g[0].checkbox("No storage location yet", key="sl_nostore")
+    no_proc = g[1].checkbox("Not processed yet", key="sl_noproc")
+    search = g[2].text_input("Search sample ID or notes", key="sl_search")
+    st.caption("Leave a filter blank to include everything. Save any edits before changing the filters.")
+
+    view = df
+    if exp_sel:
+        view = view[view["experiment"].isin(exp_sel)]
+    if date_sel:
+        view = view[view["collection_date"].astype(str).isin(date_sel)]
+    if type_sel:
+        view = view[view["sample_type"].isin(type_sel)]
+    if an_sel:
+        view = view[view["analyte"].isin(an_sel)]
+    if no_store:
+        view = view[view["storage_location"].isna() | (view["storage_location"] == "")]
+    if no_proc:
+        view = view[view["date_processed"].isna()]
+    if search.strip():
+        q = search.strip().lower()
+        view = view[view["sample_id"].str.lower().str.contains(q, regex=False)
+                    | view["notes"].fillna("").str.lower().str.contains(q, regex=False)]
+
+    n_nostore = int((view["storage_location"].isna() | (view["storage_location"] == "")).sum())
+    n_noproc = int(view["date_processed"].isna().sum())
+    st.caption(f"{len(view)} of {len(df)} samples shown. {n_nostore} without a storage location, "
+               f"{n_noproc} not yet processed.")
+    st.download_button("Download shown samples (CSV)", view.drop(columns=["id"]).to_csv(index=False).encode(),
+                       "samples.csv", "text/csv")
+
+    show_cols = [c for c in SAMPLE_COLS if c != "id"]
+    if view.empty:
+        return
+    if not IS_EDITOR or len(view) > 2000:
+        if IS_EDITOR:
+            st.info("More than 2,000 samples match - narrow the filters above to edit them.")
+        st.dataframe(view[show_cols], hide_index=True, use_container_width=True)
+        return
+
+    ed_df = view[SAMPLE_COLS].reset_index(drop=True)
+    ed_df.insert(0, "Delete?", False)
+    opts = sorted(set(storage) | {x for x in view["storage_location"].dropna() if x})
+    cfg = {
+        "id": None,
+        "Delete?": st.column_config.CheckboxColumn("Delete?", help="Tick to remove a sample logged by mistake"),
+        "storage_location": st.column_config.SelectboxColumn("Storage location", options=opts),
+        "storage_detail": st.column_config.TextColumn("Storage detail (shelf / box)"),
+        "date_processed": st.column_config.DateColumn("Date processed", format="YYYY-MM-DD"),
+        "processed_by": st.column_config.TextColumn("Tech"),
+        "notes": st.column_config.TextColumn("Notes"),
+    }
+    disabled = [c for c in ed_df.columns if c not in EDIT_COLS + ["Delete?"]]
+    key = f"sl_editor_{st.session_state.get('sl_n', 0)}_" + hashlib.md5(
+        ",".join(map(str, ed_df["id"])).encode()).hexdigest()[:8]
+    edited = st.data_editor(ed_df, key=key, hide_index=True, use_container_width=True,
+                            column_config=cfg, disabled=disabled)
+
+    changed, to_delete = [], []
+    for i in range(len(ed_df)):
+        if bool(edited.at[i, "Delete?"]):
+            to_delete.append(int(ed_df.at[i, "id"]))
+        elif any(_norm(edited.at[i, c]) != _norm(ed_df.at[i, c]) for c in EDIT_COLS):
+            changed.append(i)
+
+    if st.button(f"Save changes ({len(changed)})", type="primary", disabled=not changed):
+        payload, warns = [], set()
+        for i in changed:
+            row = {"id": int(ed_df.at[i, "id"])}
+            for c in EDIT_COLS:
+                v = _norm(edited.at[i, c])
+                row[c] = v.isoformat() if isinstance(v, date) else v
+            payload.append(row)
+            w = storage_warning(ed_df.at[i, "storage_requirement"], row["storage_location"])
+            if w:
+                warns.add(f"{ed_df.at[i, 'analyte']} {w}")
+        try:
+            n = rpc("update_samples", {"p_rows": payload})
+            load_samples.clear()
+            st.session_state["sl_n"] = st.session_state.get("sl_n", 0) + 1
+            st.session_state["flash_smp"] = f"Saved changes to {n} samples."
+            if warns:
+                st.session_state["flash_smp_warn"] = "Check storage: " + "; ".join(sorted(warns)[:4])
+            st.rerun()
+        except RuntimeError as e:
+            st.error(str(e))
+
+    if to_delete:
+        st.warning(f"{len(to_delete)} sample(s) ticked for deletion.")
+        sure = st.checkbox("Yes, permanently delete the ticked samples", key="sl_sure")
+        if st.button("Delete ticked samples", disabled=not sure):
+            try:
+                delete_rows("samples", {"id": f"in.({','.join(map(str, to_delete))})"})
+                load_samples.clear()
+                st.session_state["sl_n"] = st.session_state.get("sl_n", 0) + 1
+                st.session_state["flash_smp"] = f"Deleted {len(to_delete)} samples."
+                st.rerun()
+            except RuntimeError as e:
+                st.error(str(e))
+
+
+def samples_tab():
+    st.title("Physical samples")
+    if st.session_state.get("flash_smp"):
+        st.success(st.session_state.pop("flash_smp"))
+    if st.session_state.get("flash_smp_warn"):
+        st.warning(st.session_state.pop("flash_smp_warn"))
+    try:
+        refs = load_sample_refs()
+    except Exception as e:
+        st.error(f"Could not load the sample reference files: {e}")
+        return
+    if IS_EDITOR:
+        t_log, t_list = st.tabs(["Log a collection", "Sample list"])
+        with t_log:
+            log_collection(refs)
+        with t_list:
+            sample_list(refs)
+    else:
+        sample_list(refs)
+
+
+# ----------------------------------------------------------------------------
 # Page: Sensor exclusions
 # ----------------------------------------------------------------------------
 def exclusions_tab():
@@ -893,5 +1315,5 @@ def exclusions_tab():
 # ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
-{"Dashboard": dashboard_tab, "Enter data": entry_tab, "Manual data": manual_tab,
+{"Dashboard": dashboard_tab, "Enter data": entry_tab, "Manual data": manual_tab, "Samples": samples_tab,
  "Sensor exclusions": exclusions_tab}[page]()
