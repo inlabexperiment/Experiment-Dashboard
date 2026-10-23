@@ -848,7 +848,7 @@ TYPE_LETTERS = {"Water": "W", "Sediment": "S", "Swatch": "P"}
 EXTERNAL_SOURCES = {"Input water": ("Water", "InputWater"), "Input sediment": ("Sediment", "InputSediment"),
                     "Replenishment water": ("Water", "ReplenishWater")}
 SAMPLE_COLS = ["id", "sample_id", "collection_date", "timepoint", "experiment", "aquarium_id", "treatment", "contents",
-               "replicate", "sample_type", "analyte", "processing", "storage_requirement", "storage_location",
+               "sample_part", "replicate", "sample_type", "analyte", "processing", "storage_requirement", "storage_location",
                "storage_detail", "date_processed", "processed_by", "notes"]
 EDIT_COLS = ["storage_location", "storage_detail", "date_processed", "processed_by", "notes"]
 
@@ -867,7 +867,7 @@ def read_ref(path, mtime):  # mtime only makes the cache refresh when the file c
 def load_sample_refs():
     out = {}
     for key, fname in (("analytes", "sample_analytes.csv"), ("presets", "sample_presets.csv"),
-                       ("storage", "storage_locations.csv")):
+                       ("storage", "storage_locations.csv"), ("splits", "sample_splits.csv")):
         p = find_ref(fname)
         if p is None:
             raise FileNotFoundError(f"{fname} was not found next to app.py")
@@ -969,22 +969,33 @@ def check_units(units):
     return problems
 
 
-def build_sample_rows(exp, collected, units, analytes, notes, storage):
+def split_rules(df):
+    """sample_splits.csv -> {(experiment, contents, sample type): [parts]}. Aquaria with these contents are sampled
+    into several separate containers for that sample type (e.g. Macroplastics Mixed swatches: PP, CA, PS)."""
+    return {(r["Experiment"], r["Contents"], r["Sample Type"]): [x.strip() for x in r["Parts"].split(";") if x.strip()]
+            for _, r in df.iterrows()}
+
+
+def build_sample_rows(exp, collected, units, analytes, notes, storage, splits=None):
+    splits = splits or {}
     tp = timepoint_label(collected, T0_DATES[exp])
     rows = []
     for u in units:
         for _, a in analytes.iterrows():
             stype = a["Sample Type"]
             loc, detail = storage.get((a["Analyte"], stype), (None, None))
-            sid = "_".join([collected.strftime("%y%m%d"), tp, EXP_CODES.get(exp, exp[:3].upper()), u["tcode"],
-                            u["ccode"], u["replicate"], TYPE_LETTERS.get(stype, stype[:1].upper()), a["Code"]])
-            rows.append({
-                "sample_id": sid, "collection_date": collected.isoformat(), "timepoint": tp, "experiment": exp,
-                "aquarium_id": u["aquarium_id"], "treatment": u["treatment"], "contents": u["contents"],
-                "replicate": u["replicate"], "sample_type": stype, "analyte": a["Analyte"],
-                "processing": a["Sample Treatment"] or None, "storage_requirement": a["Storage Requirement"] or None,
-                "storage_location": loc or None, "storage_detail": detail or None, "notes": notes or None,
-            })
+            for part in splits.get((exp, u["contents"], stype)) or [None]:
+                ctoken = u["ccode"] if part is None else f"{u['ccode']}-{re.sub(r'[^A-Za-z0-9]', '', part)}"
+                sid = "_".join([collected.strftime("%y%m%d"), tp, EXP_CODES.get(exp, exp[:3].upper()), u["tcode"],
+                                ctoken, u["replicate"], TYPE_LETTERS.get(stype, stype[:1].upper()), a["Code"]])
+                rows.append({
+                    "sample_id": sid, "collection_date": collected.isoformat(), "timepoint": tp, "experiment": exp,
+                    "aquarium_id": u["aquarium_id"], "treatment": u["treatment"], "contents": u["contents"],
+                    "sample_part": part, "replicate": u["replicate"], "sample_type": stype, "analyte": a["Analyte"],
+                    "processing": a["Sample Treatment"] or None,
+                    "storage_requirement": a["Storage Requirement"] or None,
+                    "storage_location": loc or None, "storage_detail": detail or None, "notes": notes or None,
+                })
     return rows
 
 
@@ -995,6 +1006,7 @@ def set_analytes(labels):
 def log_collection(refs):
     presets, analytes_all = refs["presets"], refs["analytes"]
     storage = refs["storage"]["Location"].tolist()
+    splits = split_rules(refs["splits"])
     if META_PROBLEM:
         st.warning(f"metadata.csv: {META_PROBLEM}")
 
@@ -1052,7 +1064,7 @@ def log_collection(refs):
         return
     sel = pool_an.loc[[labels[k] for k in picked]]
 
-    preview = build_sample_rows(exp, collected, units, sel, notes, {})
+    preview = build_sample_rows(exp, collected, units, sel, notes, {}, splits)
     try:
         have = {r["sample_id"] for r in select_all(
             "samples", [("select", "sample_id"), ("collection_date", f"eq.{collected.isoformat()}")])}
@@ -1063,6 +1075,10 @@ def log_collection(refs):
     unit_word = "aquaria" if mode != "external" else "replicates"
     st.markdown(f"**{len(units)} {unit_word} × {len(sel)} analytes = {len(preview)} samples**"
                 + (f" ({len(preview) - n_new} already logged, they will be skipped)" if n_new != len(preview) else ""))
+    n_parts = sum(1 for r in preview if r["sample_part"])
+    if n_parts:
+        st.caption(f"{n_parts} of these are separate part samples (e.g. Mixed swatches are split into PP / CA / PS), "
+                   "which is why the total is higher than aquaria × analytes.")
     st.caption("Example ID: " + preview[0]["sample_id"])
 
     st.markdown("**Where are they stored?** (optional - you can also fill this in later from the Sample list)")
@@ -1089,7 +1105,7 @@ def log_collection(refs):
 
     if st.button(f"Create {n_new} samples", type="primary", disabled=n_new == 0):
         try:
-            added = insert_samples(build_sample_rows(exp, collected, units, sel, notes, store_map))
+            added = insert_samples(build_sample_rows(exp, collected, units, sel, notes, store_map, splits))
             load_samples.clear()
             st.session_state["flash_smp"] = f"Created {added} samples for {collected}."
             st.rerun()
