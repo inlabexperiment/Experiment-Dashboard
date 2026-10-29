@@ -510,14 +510,14 @@ qc[0].button("7 d", on_click=set_range, args=(6,), use_container_width=True)
 qc[1].button("30 d", on_click=set_range, args=(29,), use_container_width=True)
 qc[2].button("90 d", on_click=set_range, args=(89,), use_container_width=True)
 
-res_name, tmin, tmax, cmin, cmax = "Auto", 5.0, 40.0, 0.0, 5000.0
+res_name, tmin, tmax, cmin, cmax = "Auto", 2.0, 40.0, 0.0, 5000.0
 if page == "Dashboard":
     res_name = st.sidebar.selectbox("Time resolution", list(RESOLUTIONS), help=(
         "Each plotted point is the median of the readings in that time window. "
         "Auto keeps plots fast; choose Raw to see individual readings."))
     with st.sidebar.expander("Data cleaning limits"):
         st.caption("Readings outside these limits are treated as missing (NA).")
-        tmin = st.number_input("Temperature min (C)", value=5.0)
+        tmin = st.number_input("Temperature min (C)", value=2.0)
         tmax = st.number_input("Temperature max (C)", value=40.0)
         cmin = st.number_input("CO2 min (ppm)", value=0.0)
         cmax = st.number_input("CO2 max (ppm)", value=5000.0)
@@ -662,8 +662,229 @@ def spot_check_section():
         st.plotly_chart(fig, use_container_width=True)
 
 
+# ----------------------------------------------------------------------------
+# Download: continuous data with sensor exclusions removed
+# ----------------------------------------------------------------------------
+CLEAN_RES = {"Raw (every reading, 1 min)": None, "5 min": "5min", "15 min": "15min", "1 hour": "1h",
+             "6 hours": "6h", "1 day": "1D"}
+MAX_EXPORT_ROWS = 400_000
+
+
+def fetch_continuous_raw(start_iso, end_iso, on_progress=None):
+    """Every raw reading in [start, end), paging past the API's 1000-row limit."""
+    url = f"{SUPABASE_URL}/rest/v1/continuous"
+    base = [("select", "*"), ("ts", f"gte.{start_iso}"), ("ts", f"lt.{end_iso}")]
+    total = None
+    try:  # how many rows? (lets us show progress and refuse absurdly large requests)
+        r = requests.get(url, headers=_headers({"Prefer": "count=exact", "Range-Unit": "items", "Range": "0-0"}),
+                         params=base, timeout=60)
+        total = int(r.headers.get("Content-Range", "").split("/")[-1])
+    except Exception:
+        total = None
+    too_big = (f"That date range holds more than {MAX_EXPORT_ROWS:,} readings. Download it in shorter pieces "
+               "(change the sidebar dates) or choose a coarser resolution for a shorter range.")
+    if total is not None and total > MAX_EXPORT_ROWS:
+        raise RuntimeError(too_big)
+    rows, offset, page = [], 0, 1000
+    while True:
+        r = requests.get(url, headers=_headers(),
+                         params=base + [("order", "ts.asc"), ("limit", page), ("offset", offset)], timeout=60)
+        chunk = _check(r).json()
+        rows += chunk
+        if on_progress:
+            on_progress(len(rows), total)
+        if len(chunk) < page:
+            return pd.DataFrame(rows)
+        offset += page
+        if len(rows) > MAX_EXPORT_ROWS:
+            raise RuntimeError(too_big)
+
+
+def fmt_local(ts):
+    return pd.Timestamp(ts).tz_convert(DISPLAY_TZ).strftime("%b %d %Y %H:%M")
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_corrections():
+    """Corrections applied to the stored continuous data (table data_corrections); [] if there are none."""
+    try:
+        return select_all("data_corrections", {"select": "*", "order": "start_ts.asc"})
+    except Exception:
+        return []
+
+
+def corrections_overlapping(s_utc, e_utc):
+    return [c for c in load_corrections()
+            if pd.to_datetime(c["start_ts"], utc=True) < pd.Timestamp(e_utc)
+            and pd.to_datetime(c["end_ts"], utc=True) >= pd.Timestamp(s_utc)]
+
+
+def corrections_notice():
+    if start_d > end_d:
+        return
+    s_utc = local_to_utc(datetime.combine(start_d, time(0, 0)))
+    e_utc = local_to_utc(datetime.combine(end_d + timedelta(days=1), time(0, 0)))
+    for c in corrections_overlapping(s_utc, e_utc):
+        cols = ", ".join(x.strip() for x in c["columns"].split(","))
+        st.info(f"**Data correction ({c['label']}):** {cols} between {fmt_local(c['start_ts'])} and "
+                f"{fmt_local(c['end_ts'])} were recalculated in the database"
+                + (f" on {c['applied_on']}." if c.get("applied_on") else "."))
+        with st.expander("Details of this correction"):
+            st.write(c["description"])
+
+
+def make_clean_continuous(df, exclusions, limits, rule, corrections=()):
+    """Blank (NA) every reading that falls inside a sensor exclusion window; optionally also readings outside the
+    cleaning limits; optionally take medians per time window. Returns (table, readings removed per sensor,
+    readings removed by limits). Rows are never dropped, so other sensors keep their data at the same timestamps."""
+    out = pd.DataFrame({"ts": pd.to_datetime(df["ts"], utc=True)})
+    cols = [c for c in VALUE_COLS if c in df.columns]
+    for c in cols:
+        out[c] = pd.to_numeric(df[c], errors="coerce")
+    flags = []
+    for c in corrections:  # 1 for readings inside a window where stored values were corrected, else 0
+        in_window = (out["ts"] >= pd.to_datetime(c["start_ts"], utc=True)) & (out["ts"] <= pd.to_datetime(c["end_ts"], utc=True))
+        out[c["label"]] = in_window.astype(int)
+        flags.append(c["label"])
+    removed = {}
+    for e in exclusions:
+        col = e["column_name"]
+        if col not in out:
+            continue
+        mask = (out["ts"] >= pd.to_datetime(e["start_ts"], utc=True)) & out[col].notna()
+        if e.get("end_ts"):
+            mask &= out["ts"] <= pd.to_datetime(e["end_ts"], utc=True)
+        removed[col] = removed.get(col, 0) + int(mask.sum())
+        out.loc[mask, col] = np.nan
+    n_limits = 0
+    if limits:
+        t_lo, t_hi, c_lo, c_hi = limits
+        for c in cols:
+            lo, hi = (t_lo, t_hi) if c in TEMP_COLS else (c_lo, c_hi)
+            bad = out[c].notna() & ((out[c] < lo) | (out[c] > hi))
+            n_limits += int(bad.sum())
+            out.loc[bad, c] = np.nan
+    local = out["ts"].dt.tz_convert(DISPLAY_TZ).dt.tz_localize(None)
+    if rule is None:
+        res = out.drop(columns="ts")
+        res.insert(0, "timestamp_utc", out["ts"].dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        res.insert(0, "timestamp_local", local.dt.strftime("%Y-%m-%d %H:%M:%S"))
+    else:
+        rs = out.drop(columns="ts").set_index(local).resample(rule)
+        res = rs[cols].median()
+        for f in flags:  # a time window is flagged if any reading in it was corrected
+            res[f] = rs[f].max()
+        res = res.dropna(subset=cols, how="all").rename_axis("timestamp_local").reset_index()
+        for f in flags:
+            res[f] = res[f].astype(int)
+        res["timestamp_local"] = res["timestamp_local"].dt.strftime("%Y-%m-%d %H:%M:%S")
+    return res, removed, n_limits
+
+
+def build_export_notes(start, end, res_label, limits, excl, removed, corrections, s_utc, e_utc):
+    """Plain-text description of how the downloaded file was made."""
+    L = ["Continuous sensor data export",
+         f"Date range (local time, {DISPLAY_TZ}): {start} to {end}",
+         f"Resolution: {res_label}" + ("" if res_label.startswith("Raw") else " (median of the readings in each window)"),
+         "Timestamps: timestamp_local is local time; timestamp_utc is UTC.",
+         "Columns: temp_Nc = water temperature (C) for device N; co2_Nc = CO2 (ppm) for device N.", ""]
+    L.append("Sensor exclusions applied (the sensor's readings inside each window are blank; other sensors are unaffected):")
+    mine = [e for e in excl if pd.to_datetime(e["start_ts"], utc=True) < pd.Timestamp(e_utc)
+            and (not e.get("end_ts") or pd.to_datetime(e["end_ts"], utc=True) >= pd.Timestamp(s_utc))]
+    for e in mine:
+        end_txt = fmt_local(e["end_ts"]) if e.get("end_ts") else "ongoing"
+        L.append(f"- {SENSORS.get(e['column_name'], e['column_name'])}: {fmt_local(e['start_ts'])} to {end_txt}"
+                 + (f" - {e['reason']}" if e.get("reason") else ""))
+    if not mine:
+        L.append("- none in this date range")
+    if removed:
+        L.append("Raw readings blanked: " + "; ".join(f"{k}: {v:,}" for k, v in removed.items()))
+    L.append("")
+    if limits:
+        L.append(f"Data cleaning limits applied (readings outside are blank): temperature {limits[0]:g} to {limits[1]:g} C, "
+                 f"CO2 {limits[2]:g} to {limits[3]:g} ppm.")
+    else:
+        L.append("Data cleaning limits were NOT applied.")
+    L.append("")
+    L.append("Corrections already applied to the stored values:")
+    for c in corrections:
+        L.append(f"- {c['label']}: {c['columns']}, {fmt_local(c['start_ts'])} to {fmt_local(c['end_ts'])}"
+                 + (f" (applied {c['applied_on']})" if c.get("applied_on") else ""))
+        L.append(f"  {c['description']}")
+        L.append(f"  In the CSV, the column '{c['label']}' is 1 for rows inside this window and 0 otherwise.")
+    if not corrections:
+        L.append("- none affecting this date range")
+    return "\n".join(L) + "\n"
+
+
+def continuous_export_section():
+    with st.expander("Download continuous data with sensor exclusions removed"):
+        st.caption("Uses the sidebar dates. Readings inside a sensor's exclusion window (see Sensor exclusions) are left "
+                   "blank for that sensor only, so every other sensor keeps its data at the same timestamps. The "
+                   "database is not changed. Timestamps are given in local time and UTC.")
+        c1, c2 = st.columns([1, 2])
+        res_label = c1.selectbox("Resolution", list(CLEAN_RES), key="cx_res",
+                                 help="Coarser choices give the median of the readings in each time window.")
+        apply_limits = c2.checkbox(
+            f"Also blank readings outside the Data cleaning limits (temperature {tmin:g}-{tmax:g} C, "
+            f"CO2 {cmin:g}-{cmax:g} ppm)", key="cx_limits")
+        limits = (tmin, tmax, cmin, cmax) if apply_limits else None
+        sig = (str(start_d), str(end_d), res_label, limits)
+
+        if st.button("Prepare file", key="cx_prepare"):
+            if start_d > end_d:
+                st.error("Start date is after end date.")
+            else:
+                bar = st.progress(0.0, text="Loading readings...")
+
+                def on_progress(n, total):
+                    bar.progress(min(n / total, 1.0) if total else 0.0, text=f"Loaded {n:,} readings...")
+                try:
+                    s_utc = local_to_utc(datetime.combine(start_d, time(0, 0)))
+                    e_utc = local_to_utc(datetime.combine(end_d + timedelta(days=1), time(0, 0)))
+                    raw = fetch_continuous_raw(s_utc.isoformat(), e_utc.isoformat(), on_progress)
+                    if raw.empty:
+                        st.session_state.pop("cx_export", None)
+                        st.info("No continuous data in this date range.")
+                    else:
+                        excl = select_all("exclusions", {"select": "*"})
+                        corrs = corrections_overlapping(s_utc, e_utc)
+                        table, removed, n_limits = make_clean_continuous(raw, excl, limits, CLEAN_RES[res_label], corrs)
+                        st.session_state["cx_export"] = {
+                            "sig": sig, "csv": table.to_csv(index=False).encode(), "rows": len(table),
+                            "raw_rows": len(raw), "removed": removed, "n_limits": n_limits,
+                            "name": f"continuous_clean_{start_d}_to_{end_d}.csv",
+                            "notes": build_export_notes(start_d, end_d, res_label, limits, excl, removed, corrs,
+                                                        s_utc, e_utc).encode(),
+                            "notes_name": f"continuous_clean_{start_d}_to_{end_d}_notes.txt"}
+                except Exception as e:
+                    st.error(f"Could not prepare the file: {e}")
+                bar.empty()
+
+        ex = st.session_state.get("cx_export")
+        if ex and ex["sig"] == sig:
+            total_removed = sum(ex["removed"].values())
+            st.success(f"{ex['rows']:,} rows ready ({ex['raw_rows']:,} raw readings). "
+                       f"{total_removed:,} sensor readings blanked by exclusions"
+                       + (f", {ex['n_limits']:,} more outside the cleaning limits." if limits else "."))
+            if ex["removed"]:
+                st.dataframe(pd.DataFrame({"Sensor": [SENSORS.get(k, k) for k in ex["removed"]],
+                                           "Raw readings blanked": list(ex["removed"].values())}),
+                             hide_index=True, use_container_width=True)
+            d1, d2 = st.columns(2)
+            d1.download_button("Download CSV", ex["csv"], ex["name"], "text/csv", key="cx_download",
+                               use_container_width=True)
+            d2.download_button("Download notes (TXT)", ex["notes"], ex["notes_name"], "text/plain", key="cx_notes",
+                               use_container_width=True,
+                               help="Which exclusions, limits and database corrections the CSV reflects.")
+        elif ex:
+            st.caption("The dates or settings changed - click 'Prepare file' again.")
+
+
 def dashboard_tab():
     continuous_section()
+    corrections_notice()
+    continuous_export_section()
     spot_check_section()
 
 
