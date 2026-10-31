@@ -1,19 +1,25 @@
 """
 Aquarium monitoring dashboard (Streamlit + Supabase)
 
-Pages (sidebar): Dashboard | Enter data | Manual data | Samples | Sensor exclusions
+Pages (sidebar): Dashboard | Enter data | Manual data | Samples | Observations | Photos | Sensor exclusions
 
 Needs, next to this file (in the repo's dashboard/ folder):
     metadata.csv           columns: Aquaria ID, Device Treatment, Contents, Replicate (Replicate is used by the Samples page)
     sample_analytes.csv    analytes that can be collected, per experiment (Samples page)
     sample_presets.csv     the "what was sampled" choices (Samples page)
     storage_locations.csv  the storage location dropdown (Samples page)
+    photo_log.csv          written by photo_tools.py: original -> renamed photo names (Photos page)
 Secrets: SUPABASE_URL, SUPABASE_SERVICE_KEY, APP_PASSWORD (viewers), EDITOR_PASSWORD (data entry),
          DISPLAY_TZ, and optionally HIDE_FROM_ENTRY / MANUAL_PARAMS
+Photos page (photos live in a Google Drive folder shared with a service account):
+         DRIVE_PHOTO_FOLDER_ID, and optionally SERVICE_ACCOUNT_KEY (name of the secrets section holding the
+         service-account JSON; default "gcp_service_account"). Needs `google-auth` in requirements.txt.
+Observations page: needs the `observations` table + `save_observations` function (supabase_observations.sql).
 """
 import hashlib
 import hmac
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
@@ -73,6 +79,29 @@ ENTRY_LABELS = {
     "CO2 (ppm)": "CO2 ppm", "DO (mg/L)": "DO mg/L", "SpC (field sensor, uS/cm)": "SpC field",
     "SpC (pocket pro, uS/cm)": "SpC pocket", "Salinity (ppt)": "Sal ppt", "TDS (ppm)": "TDS ppm",
     "Temperature (C)": "Temp C", "pH": "pH", "Turbidity (NTU)": "Turbidity NTU",
+}
+
+# Observation sheets. The dropdown choices below are plain text in the database, so you can change them
+# at any time (no database change needed); values already saved that are no longer listed stay visible.
+OBS_OPTIONS = {
+    "water_clarity": ["Clear", "Slightly cloudy", "Cloudy", "Opaque"],
+    "biofilm_thickness": ["Thin", "Moderate", "Thick"],
+    "biofilm_coverage": ["<10%", "10-25%", "25-50%", "50-75%", ">75%"],
+    "plant_type": ["Filamentous", "Vascular"],
+    "plant_amount": ["Trace", "Some", "Moderate", "Abundant"],
+    "plant_form": ["Diffuse", "Clumped"],
+}
+OBS_COLS = ["aquarium_id", "water_clarity", "water_color", "biofilm", "biofilm_thickness", "biofilm_coverage",
+            "biofilm_color", "worms", "plants", "plant_type", "plant_size", "plant_amount", "plant_form",
+            "other_obs", "notes"]
+OBS_BOOL_COLS = ["biofilm", "worms", "plants"]
+OBS_TEXT_COLS = [c for c in OBS_COLS[1:] if c not in OBS_BOOL_COLS]
+OBS_LABELS = {
+    "aquarium_id": "Aquarium", "water_clarity": "Water clarity", "water_color": "Water color",
+    "biofilm": "Biofilm", "biofilm_thickness": "Biofilm thickness", "biofilm_coverage": "Biofilm coverage",
+    "biofilm_color": "Biofilm color", "worms": "Worms", "plants": "Plants", "plant_type": "Plant type",
+    "plant_size": "Plant size", "plant_amount": "Plant amount", "plant_form": "Filamentous form",
+    "other_obs": "Other (insects, plastics...)", "notes": "Notes",
 }
 
 DEVICES = list(range(1, 9))
@@ -498,7 +527,7 @@ if HAS_LOGIN:
     if st.sidebar.button("Log out", use_container_width=True):
         st.session_state.clear()
         st.rerun()
-PAGES = ["Dashboard"] + (["Enter data"] if IS_EDITOR else []) + ["Manual data", "Samples"] + (["Sensor exclusions"] if IS_EDITOR else [])
+PAGES = ["Dashboard"] + (["Enter data"] if IS_EDITOR else []) + ["Manual data", "Samples", "Observations", "Photos"] + (["Sensor exclusions"] if IS_EDITOR else [])
 page = st.sidebar.radio("Go to", PAGES, key="page")
 st.sidebar.markdown("---")
 st.session_state.setdefault("start_date", now_local_date() - timedelta(days=29))
@@ -1550,7 +1579,421 @@ def exclusions_tab():
 
 
 # ----------------------------------------------------------------------------
+# Page: Observations (paper observation sheets: water, biofilm, worms, plants, other)
+# ----------------------------------------------------------------------------
+OBS_ALL_COLS = ["id", "obs_date"] + OBS_COLS
+
+
+def _has(v):
+    return v is not None and not (isinstance(v, float) and pd.isna(v)) and str(v).strip() != ""
+
+
+def _flag(v):
+    return bool(v) if _has(v) else False
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_observations(start_d, end_d):
+    q = [("select", "*"), ("obs_date", f"gte.{start_d}"), ("obs_date", f"lte.{end_d}"),
+         ("order", "obs_date.asc,aquarium_id.asc")]
+    df = pd.DataFrame(select_all("observations", q))
+    for c in OBS_ALL_COLS:
+        if c not in df:
+            df[c] = None
+    df = df[OBS_ALL_COLS].copy()
+    df["aquarium_id"] = df["aquarium_id"].astype(str).str.strip().str.upper()
+    df["obs_date"] = pd.to_datetime(df["obs_date"])
+    for c in OBS_BOOL_COLS:
+        df[c] = df[c].map(_flag)
+    return df
+
+
+def obs_summary(r):
+    """One readable line for an observation row (shown beside photos)."""
+    parts = []
+    water = [str(r[k]) for k in ("water_clarity", "water_color") if _has(r.get(k))]
+    if water:
+        parts.append("Water: " + ", ".join(water))
+    bio = [str(r[k]) for k in ("biofilm_thickness", "biofilm_coverage", "biofilm_color") if _has(r.get(k))]
+    if _flag(r.get("biofilm")) or bio:
+        parts.append("Biofilm: " + (", ".join(bio) or "present"))
+    if _flag(r.get("worms")):
+        parts.append("Worms present")
+    plant = [str(r[k]) for k in ("plant_type", "plant_size", "plant_amount", "plant_form") if _has(r.get(k))]
+    if _flag(r.get("plants")) or plant:
+        parts.append("Plants: " + (", ".join(plant) or "present"))
+    if _has(r.get("other_obs")):
+        parts.append(f"Other: {r['other_obs']}")
+    if _has(r.get("notes")):
+        parts.append(f"Notes: {r['notes']}")
+    return " · ".join(parts)
+
+
+def set_obs_devices(devs, pos):
+    st.session_state["obs_devices"] = devs
+    st.session_state["obs_positions"] = pos
+
+
+def _clean(v):
+    return str(v).strip() if _has(v) else None
+
+
+def build_obs_rows(edited):
+    """Turn the edited table into rows for save_observations. Returns (rows, errors)."""
+    rows, errors, seen = [], [], set()
+    for _, r in edited.iterrows():
+        aq = r["aquarium_id"]
+        if not _has(aq):
+            continue
+        if aq in seen:
+            errors.append(f"Aquarium {aq} appears more than once.")
+        seen.add(aq)
+        row = {"aquarium_id": aq}
+        for c in OBS_TEXT_COLS:
+            row[c] = _clean(r[c])
+        for c in OBS_BOOL_COLS:
+            row[c] = _flag(r[c])
+        if row["plant_form"] and not row["plant_type"]:
+            row["plant_type"] = "Filamentous"          # diffuse/clumped only exists for filamentous algae
+        if row["plant_form"] and row["plant_type"] != "Filamentous":
+            errors.append(f"{aq}: diffuse/clumped only applies to filamentous plants.")
+        # filling in a detail counts as ticking its box
+        if any(row[c] for c in ("biofilm_thickness", "biofilm_coverage", "biofilm_color")):
+            row["biofilm"] = True
+        if any(row[c] for c in ("plant_type", "plant_size", "plant_amount", "plant_form")):
+            row["plants"] = True
+        rows.append(row)
+    return rows, errors
+
+
+def obs_entry():
+    st.subheader("Enter an observation sheet")
+    if st.session_state.get("flash_obs"):
+        st.success(st.session_state.pop("flash_obs"))
+    c1, _ = st.columns([1, 4])
+    obs_date = c1.date_input("Date observed", value=now_local_date(), key="obs_entry_date")
+
+    st.markdown("**1. Choose the aquaria on this sheet** (you can add or remove rows in the table below)")
+    b = st.columns([2, 2, 2, 1, 1])
+    b[0].button("Monitoring tanks (C)", on_click=set_obs_devices, args=(DEVICES, ["C"]), use_container_width=True, key="ob_b0")
+    b[1].button("Devices 1-4 (A-J)", on_click=set_obs_devices, args=([1, 2, 3, 4], POSITIONS), use_container_width=True, key="ob_b1")
+    b[2].button("Devices 5-8 (A-J)", on_click=set_obs_devices, args=([5, 6, 7, 8], POSITIONS), use_container_width=True, key="ob_b2")
+    b[3].button("Clear", on_click=set_obs_devices, args=([], []), use_container_width=True, key="ob_b3")
+    m1, m2, m3 = st.columns(3)
+    devs = m1.multiselect("Devices", DEVICES, key="obs_devices")
+    poss = m2.multiselect("Positions", POSITIONS, key="obs_positions")
+    extra = m3.multiselect("Extra individual aquaria", ALL_IDS, key="obs_extra")
+
+    try:
+        existing = load_observations(str(obs_date), str(obs_date))
+    except Exception as e:
+        st.error(f"Could not load existing observations: {e}")
+        return
+
+    ids = sorted({f"{d}{p}" for d in devs for p in poss} | set(extra) | set(existing["aquarium_id"]), key=id_sort_key)
+    base = pd.DataFrame({"aquarium_id": pd.Series(ids, dtype="object")})
+    for c in OBS_COLS[1:]:
+        if c in OBS_BOOL_COLS:
+            base[c] = pd.Series([False] * len(ids), dtype=bool)
+        else:
+            base[c] = pd.Series([None] * len(ids), dtype="object")
+    for _, r in existing.iterrows():
+        i = base.index[base["aquarium_id"] == r["aquarium_id"]]
+        for c in OBS_COLS[1:]:
+            base.loc[i, c] = _flag(r[c]) if c in OBS_BOOL_COLS else (str(r[c]) if _has(r[c]) else None)
+
+    st.markdown("**2. Fill in what was seen** (Tab / Enter to move)")
+    st.caption("A saved row means the aquarium was looked at on this date, so an unticked box means \"not seen\". "
+               "For sheets where only unusual aquaria were noted, include just those aquaria. "
+               "Filling in a biofilm or plant detail counts as ticking its box, and diffuse/clumped implies filamentous. "
+               "The early open-box sheets: put the text in Notes.")
+    if len(existing):
+        st.caption(f"{len(existing)} aquaria already saved for {obs_date}. They are shown below; "
+                   "saving replaces everything for this date with what is in the table.")
+
+    def opts(col):
+        extra_vals = [v for v in base[col].dropna().unique() if v not in OBS_OPTIONS[col]]
+        return OBS_OPTIONS[col] + extra_vals
+
+    cfg = {"aquarium_id": st.column_config.SelectboxColumn("Aquarium", options=ALL_IDS, required=True, width="small")}
+    for c in OBS_COLS[1:]:
+        if c in OBS_BOOL_COLS:
+            cfg[c] = st.column_config.CheckboxColumn(OBS_LABELS[c], default=False)
+        elif c in OBS_OPTIONS:
+            cfg[c] = st.column_config.SelectboxColumn(OBS_LABELS[c], options=opts(c), width="small")
+        elif c in ("other_obs", "notes"):
+            cfg[c] = st.column_config.TextColumn(OBS_LABELS[c], max_chars=500, width="large")
+        else:
+            cfg[c] = st.column_config.TextColumn(OBS_LABELS[c], max_chars=60, width="small")
+    sig = hashlib.md5(("|".join(ids) + str(obs_date)).encode()).hexdigest()[:10]
+    edited = st.data_editor(base, key=f"obs_sheet_{sig}_{st.session_state.get('obs_save_n', 0)}",
+                            num_rows="dynamic", hide_index=True, use_container_width=True, column_config=cfg)
+
+    allow_empty = False
+    if len(existing):
+        allow_empty = st.checkbox("Allow saving an empty sheet (this DELETES all observations for this date)")
+
+    if st.button("Save observations", type="primary"):
+        rows, errors = build_obs_rows(edited)
+        if errors:
+            st.error(" ".join(sorted(set(errors))))
+        elif not rows and not allow_empty:
+            st.warning("There are no aquaria to save.")
+        else:
+            try:
+                n = rpc("save_observations", {"p_date": str(obs_date), "p_rows": rows})
+                load_observations.clear()
+                st.session_state["obs_save_n"] = st.session_state.get("obs_save_n", 0) + 1
+                st.session_state["flash_obs"] = f"Saved observations for {n} aquaria on {obs_date}."
+                st.rerun()
+            except RuntimeError as e:
+                st.error(str(e))
+
+
+def obs_view():
+    st.subheader("Saved observations")
+    all_dates = st.checkbox("Show all dates (ignore the sidebar dates)", value=True, key="obs_all_dates")
+    if all_dates:
+        d_lo, d_hi = "1900-01-01", "2999-12-31"
+    else:
+        if start_d > end_d:
+            st.error("Start date is after end date.")
+            return
+        d_lo, d_hi = str(start_d), str(end_d)
+    try:
+        df = load_observations(d_lo, d_hi)
+    except Exception as e:
+        st.error(f"Could not load observations: {e}")
+        return
+    if df.empty:
+        st.info("No observations saved for this date range.")
+        return
+    df = df.copy()
+    df["treatment"] = df["aquarium_id"].map(treat_of)
+    df["material"] = df["aquarium_id"].map(mat_of)
+    f1, f2, f3 = st.columns(3)
+    aqs = f1.multiselect("Aquaria", sorted(df["aquarium_id"].unique(), key=id_sort_key), key="obs_f_aq")
+    trs = f2.multiselect("Treatment", sorted(df["treatment"].unique()), key="obs_f_tr")
+    feats = f3.multiselect("Only rows with", ["Biofilm", "Worms", "Plants"], key="obs_f_feat")
+    if aqs:
+        df = df[df["aquarium_id"].isin(aqs)]
+    if trs:
+        df = df[df["treatment"].isin(trs)]
+    for f in feats:
+        df = df[df[f.lower()]]
+    view = df.copy()
+    view["obs_date"] = view["obs_date"].dt.date
+    view = view[["id", "obs_date", "aquarium_id", "treatment", "material"] + OBS_COLS[1:]]
+    st.dataframe(view, use_container_width=True, hide_index=True)
+    st.download_button("Download table (CSV)", view.to_csv(index=False).encode(), "observations.csv", "text/csv")
+    if IS_EDITOR:
+        st.markdown("### Delete a single record")
+        st.caption("Use the id column above. (To fix a whole sheet, re-save that date under Enter observations.)")
+        del_id = st.number_input("Record id", min_value=0, step=1, value=0, key="obs_del_id")
+        if st.button("Delete record", key="obs_del_btn") and del_id > 0:
+            try:
+                delete_rows("observations", {"id": f"eq.{int(del_id)}"})
+                load_observations.clear()
+                st.rerun()
+            except RuntimeError as e:
+                st.error(str(e))
+
+
+def observations_tab():
+    st.title("Observations")
+    if IS_EDITOR:
+        t_enter, t_view = st.tabs(["Enter observations", "View observations"])
+        with t_enter:
+            obs_entry()
+        with t_view:
+            obs_view()
+    else:
+        obs_view()
+
+
+# ----------------------------------------------------------------------------
+# Page: Photos (renamed photos in a Google Drive folder; log in photo_log.csv)
+# ----------------------------------------------------------------------------
+PHOTO_LOG_FILE = next(
+    (p for p in (APP_DIR / "photo_log.csv", APP_DIR.parent / "photo_log.csv", Path("photo_log.csv")) if p.exists()),
+    None,
+)
+DRIVE_FOLDER_ID = str(secret("DRIVE_PHOTO_FOLDER_ID", "") or "").strip()
+LOCAL_PHOTO_DIR = Path(str(secret("PHOTO_DIR", APP_DIR / "renamed_small")))
+PHOTOS_PER_PAGE = 24
+MAX_CACHED_IMAGES = 300  # ~250 KB each, well within the free hosting memory limit
+
+
+@st.cache_resource
+def drive_session():
+    from google.auth.transport.requests import AuthorizedSession
+    from google.oauth2 import service_account
+    key = str(secret("SERVICE_ACCOUNT_KEY", "gcp_service_account"))
+    creds = service_account.Credentials.from_service_account_info(
+        dict(st.secrets[key]), scopes=["https://www.googleapis.com/auth/drive.readonly"])
+    return AuthorizedSession(creds)
+
+
+def list_drive_folder(session, folder_id):
+    """{filename: file_id} for every file in the folder (pages past the API's 1000-file limit)."""
+    out, token = {}, None
+    while True:
+        params = {"q": f"'{folder_id}' in parents and trashed=false", "fields": "nextPageToken, files(id,name)",
+                  "pageSize": 1000, "supportsAllDrives": "true", "includeItemsFromAllDrives": "true"}
+        if token:
+            params["pageToken"] = token
+        r = session.get("https://www.googleapis.com/drive/v3/files", params=params, timeout=30)
+        r.raise_for_status()
+        j = r.json()
+        out.update({f["name"]: f["id"] for f in j.get("files", [])})
+        token = j.get("nextPageToken")
+        if not token:
+            return out
+
+
+@st.cache_data(ttl=600, show_spinner="Listing photos in Drive...")
+def drive_index():
+    return list_drive_folder(drive_session(), DRIVE_FOLDER_ID)
+
+
+@st.cache_resource
+def image_cache():
+    return {}
+
+
+def _download(session, file_id):
+    r = session.get(f"https://www.googleapis.com/drive/v3/files/{file_id}",
+                    params={"alt": "media", "supportsAllDrives": "true"}, timeout=60)
+    r.raise_for_status()
+    return r.content
+
+
+def get_images(names):
+    """name -> image bytes (Drive: fetched in parallel, cached) or a file path (local folder)."""
+    if not DRIVE_FOLDER_ID:
+        return {n: str(LOCAL_PHOTO_DIR / n) for n in names if (LOCAL_PHOTO_DIR / n).exists()}
+    index, cache, session = drive_index(), image_cache(), drive_session()
+    todo = [n for n in names if n in index and n not in cache]
+    if todo:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for n, data in zip(todo, ex.map(lambda n: _download(session, index[n]), todo)):
+                cache[n] = data
+        while len(cache) > MAX_CACHED_IMAGES:  # evict the oldest
+            cache.pop(next(iter(cache)))
+    return {n: cache[n] for n in names if n in cache}
+
+
+@st.cache_data(show_spinner=False)
+def read_photo_log(path, mtime):  # mtime only makes the cache refresh when the file changes
+    log = pd.read_csv(path, dtype=str).fillna("")
+    log = log[log["new_name"] != ""].copy()
+    log["date"] = pd.to_datetime(log["date"], errors="coerce")
+    log = log.dropna(subset=["date"])
+    log["aquaria_id"] = log["aquaria_id"].str.strip().str.upper()
+    log["week"] = log["date"].dt.to_period("W-SUN").dt.start_time
+    log["treatment"] = log["aquaria_id"].map(treat_of)
+    log["material"] = log["aquaria_id"].map(mat_of)
+    log["replicate"] = log["aquaria_id"].map(rep_of)
+    return log
+
+
+def photos_tab():
+    st.title("Aquarium photos")
+    if PHOTO_LOG_FILE is None:
+        st.info("photo_log.csv was not found. Add it to the same folder as app.py (dashboard/photo_log.csv in "
+                "your repo) after running photo_tools.py, then reboot the app.")
+        return
+    if not DRIVE_FOLDER_ID and not LOCAL_PHOTO_DIR.exists():
+        st.warning("No photo source is set. Add DRIVE_PHOTO_FOLDER_ID to the app's Secrets.")
+        return
+    try:
+        log = read_photo_log(str(PHOTO_LOG_FILE), PHOTO_LOG_FILE.stat().st_mtime)
+    except Exception as e:
+        st.error(f"Could not read {PHOTO_LOG_FILE.name}: {e}")
+        return
+    if log.empty:
+        st.info("No renamed photos in the log yet.")
+        return
+
+    # observations from the same Monday-Sunday week as a photo are shown beside it
+    obs_by = {}
+    try:
+        obs = load_observations("1900-01-01", "2999-12-31")
+        for _, r in obs.iterrows():
+            text = obs_summary(r)
+            if text:
+                wk = r["obs_date"].to_period("W-SUN").start_time
+                obs_by.setdefault((r["aquarium_id"], wk), []).append(f"{r['obs_date']:%b %d}: {text}")
+    except Exception as e:
+        st.caption(f"Observations could not be loaded ({e}).")
+
+    top = st.columns([4, 1])
+    view = top[0].radio("View", ["One date, all aquaria", "One aquarium over time", "Group over time"], horizontal=True)
+    if top[1].button("Reload photo list", use_container_width=True):
+        drive_index.clear()
+        st.rerun()
+
+    def show(sub, key):
+        sub = sub.sort_values(["date", "aquaria_id", "new_name"]).reset_index(drop=True)
+        pages = max(1, -(-len(sub) // PHOTOS_PER_PAGE))
+        pg = st.number_input("Page", 1, pages, 1, key=key) if pages > 1 else 1
+        st.caption(f"{len(sub)} photos")
+        chunk = sub.iloc[(pg - 1) * PHOTOS_PER_PAGE: pg * PHOTOS_PER_PAGE]
+        try:
+            imgs = get_images(chunk["new_name"].tolist())
+        except ImportError:
+            st.error("The Photos page needs the `google-auth` package. Add it to requirements.txt and reboot.")
+            return
+        except Exception as e:
+            st.error(f"Could not load photos from Google Drive: {e}")
+            return
+        cols = st.columns(4)
+        noted = set()  # show each aquarium's weekly observation once per page, not under every photo
+        for i, r in chunk.iterrows():
+            with cols[i % 4]:
+                if r["new_name"] in imgs:
+                    st.image(imgs[r["new_name"]], use_container_width=True, caption=(
+                        f"{r['aquaria_id']} · {r['material']} {r['replicate']} · {r['date']:%Y-%m-%d} · {r['photo_type']}"))
+                else:
+                    st.warning(f"Not found: {r['new_name']}")
+                if (r["aquaria_id"], r["week"]) not in noted:
+                    noted.add((r["aquaria_id"], r["week"]))
+                    for line in obs_by.get((r["aquaria_id"], r["week"]), []):
+                        st.info(f"📝 {line}")
+
+    types = sorted(log["photo_type"].unique())
+    if view == "One date, all aquaria":
+        d = st.selectbox("Date", sorted(log["date"].dt.date.unique(), reverse=True))
+        sub = log[log["date"].dt.date == d]
+        t = st.multiselect("Photo type", types, default=types, key="ph_t1")
+        tr = st.multiselect("Treatment", sorted(sub["treatment"].unique()), key="ph_tr1")
+        sub = sub[sub["photo_type"].isin(t)]
+        if tr:
+            sub = sub[sub["treatment"].isin(tr)]
+        show(sub, "ph_p1")
+    elif view == "One aquarium over time":
+        a = st.selectbox("Aquarium", sorted(log["aquaria_id"].unique(), key=id_sort_key))
+        sub = log[log["aquaria_id"] == a]
+        st.write(f"**{a}** · {treat_of(a)} · {mat_of(a)} {rep_of(a)}")
+        t = st.multiselect("Photo type", types, default=types, key="ph_t2")
+        show(sub[sub["photo_type"].isin(t)], "ph_p2")
+    else:
+        c1, c2, c3 = st.columns(3)
+        tr = c1.multiselect("Treatment", sorted(log["treatment"].unique()), key="ph_tr3")
+        ct = c2.multiselect("Contents", sorted(log["material"].unique()), key="ph_ct3")
+        rp = c3.multiselect("Replicate", sorted(r for r in log["replicate"].unique() if r), key="ph_rp3")
+        sub = log
+        if tr:
+            sub = sub[sub["treatment"].isin(tr)]
+        if ct:
+            sub = sub[sub["material"].isin(ct)]
+        if rp:
+            sub = sub[sub["replicate"].isin(rp)]
+        show(sub, "ph_p3")
+
+
+# ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
 {"Dashboard": dashboard_tab, "Enter data": entry_tab, "Manual data": manual_tab, "Samples": samples_tab,
- "Sensor exclusions": exclusions_tab}[page]()
+ "Observations": observations_tab, "Photos": photos_tab, "Sensor exclusions": exclusions_tab}[page]()
