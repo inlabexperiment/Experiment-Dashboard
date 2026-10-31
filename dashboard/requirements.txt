@@ -2,3 +2,4 @@ streamlit>=1.40,<1.46
 plotly
 pandas
 requests
+google-auth
