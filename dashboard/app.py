@@ -1666,6 +1666,36 @@ def build_obs_rows(edited):
     return rows, errors
 
 
+# Short, category-marked headers (the table cuts long headers off); the full wording shows on hover.
+OBS_HEADERS = {
+    "water_clarity": "💧 Clarity", "water_color": "💧 Color",
+    "biofilm": "🦠 Biofilm", "biofilm_thickness": "🦠 Thickness", "biofilm_coverage": "🦠 Coverage",
+    "biofilm_color": "🦠 Color", "worms": "🐛 Worms",
+    "plants": "🌿 Plants", "plant_type": "🌿 Type", "plant_size": "🌿 Size", "plant_amount": "🌿 Amount",
+    "plant_form": "🌿 Form", "other_obs": "📝 Other", "notes": "📝 Notes",
+}
+OBS_HELP = {
+    "water_clarity": "Water clarity", "water_color": "Water color (type it in)",
+    "biofilm": "Tick if biofilm is present (filling in any biofilm detail ticks this for you)",
+    "biofilm_thickness": "Biofilm thickness", "biofilm_coverage": "Biofilm extent: how much surface it covers",
+    "biofilm_color": "Biofilm color (type it in)", "worms": "Worms present",
+    "plants": "Tick if plants/algae are present (filling in any plant detail ticks this for you)",
+    "plant_type": "Filamentous (algae) or vascular", "plant_size": "Size estimate, e.g. 2 cm",
+    "plant_amount": "How much is there", "plant_form": "Filamentous algae only: diffuse or clumped",
+    "other_obs": "Anything else: midges and other insects, plastics, ...",
+    "notes": "Free-text notes (the early open-box sheets go here)",
+}
+
+
+def _col(factory, *args, **kw):
+    """Build a column config, dropping `pinned` on older Streamlit versions that don't have it."""
+    try:
+        return factory(*args, **kw)
+    except TypeError:
+        kw.pop("pinned", None)
+        return factory(*args, **kw)
+
+
 def obs_entry():
     st.subheader("Enter an observation sheet")
     if st.session_state.get("flash_obs"):
@@ -1707,6 +1737,9 @@ def obs_entry():
                "For sheets where only unusual aquaria were noted, include just those aquaria. "
                "Filling in a biofilm or plant detail counts as ticking its box, and diffuse/clumped implies filamentous. "
                "The early open-box sheets: put the text in Notes.")
+    st.caption("Columns: 💧 water · 🦠 biofilm · 🐛 worms · 🌿 plants · 📝 other and notes. "
+               "Hover over a column header for details, or drag its edge to resize it. "
+               "An empty cell (shown as None) means nothing was recorded.")
     if len(existing):
         st.caption(f"{len(existing)} aquaria already saved for {obs_date}. They are shown below; "
                    "saving replaces everything for this date with what is in the table.")
@@ -1715,16 +1748,18 @@ def obs_entry():
         extra_vals = [v for v in base[col].dropna().unique() if v not in OBS_OPTIONS[col]]
         return OBS_OPTIONS[col] + extra_vals
 
-    cfg = {"aquarium_id": st.column_config.SelectboxColumn("Aquarium", options=ALL_IDS, required=True, width="small")}
+    cfg = {"aquarium_id": _col(st.column_config.SelectboxColumn, "Aquarium", options=ALL_IDS, required=True,
+                               width="small", pinned=True, help="Stays in view while you scroll sideways")}
     for c in OBS_COLS[1:]:
+        h, tip = OBS_HEADERS[c], OBS_HELP[c]
         if c in OBS_BOOL_COLS:
-            cfg[c] = st.column_config.CheckboxColumn(OBS_LABELS[c], default=False)
+            cfg[c] = _col(st.column_config.CheckboxColumn, h, default=False, width="medium", help=tip)
         elif c in OBS_OPTIONS:
-            cfg[c] = st.column_config.SelectboxColumn(OBS_LABELS[c], options=opts(c), width="small")
+            cfg[c] = _col(st.column_config.SelectboxColumn, h, options=opts(c), width="medium", help=tip)
         elif c in ("other_obs", "notes"):
-            cfg[c] = st.column_config.TextColumn(OBS_LABELS[c], max_chars=500, width="large")
+            cfg[c] = _col(st.column_config.TextColumn, h, max_chars=500, width="large", help=tip)
         else:
-            cfg[c] = st.column_config.TextColumn(OBS_LABELS[c], max_chars=60, width="small")
+            cfg[c] = _col(st.column_config.TextColumn, h, max_chars=60, width="medium", help=tip)
     sig = hashlib.md5(("|".join(ids) + str(obs_date)).encode()).hexdigest()[:10]
     edited = st.data_editor(base, key=f"obs_sheet_{sig}_{st.session_state.get('obs_save_n', 0)}",
                             num_rows="dynamic", hide_index=True, use_container_width=True, column_config=cfg)
@@ -1821,7 +1856,45 @@ PHOTO_LOG_FILE = next(
 DRIVE_FOLDER_ID = str(secret("DRIVE_PHOTO_FOLDER_ID", "") or "").strip()
 LOCAL_PHOTO_DIR = Path(str(secret("PHOTO_DIR", APP_DIR / "renamed_small")))
 PHOTOS_PER_PAGE = 24
+# What each photo tag means (shown on the Photos page). Add a tag here when you add it to photo_tools.
+PHOTO_TAG_HELP = {
+    "pre": "empty aquaria, before plastics were added",
+    "sys": "systematic weekly/monthly photos (after plastics were added)",
+    "film": "biofilm close-up",
+    "plants": "plant or algae close-up",
+    "water": "water clarity or color",
+    "plastic": "plastics",
+    "other": "anything else (e.g. insects)",
+}
 MAX_CACHED_IMAGES = 300  # ~250 KB each, well within the free hosting memory limit
+
+
+def photo_import_diagnostics():
+    """Shown when an import fails: which packages Streamlit actually installed, and where `google` comes from."""
+    import importlib.metadata as md
+    import importlib.util
+    import sys
+    lines = [f"python {sys.version.split()[0]}"]
+    pkgs = ["google-auth", "requests"]
+    try:  # whatever this google-auth version itself declares as required
+        for req in md.requires("google-auth") or []:
+            if "extra ==" not in req:
+                pkgs.append(re.split(r"[ ;<>=!~\[(]", req.strip())[0])
+    except md.PackageNotFoundError:
+        pass
+    for pkg in dict.fromkeys(pkgs):
+        try:
+            lines.append(f"{pkg}: {md.version(pkg)}")
+        except md.PackageNotFoundError:
+            lines.append(f"{pkg}: NOT INSTALLED")
+    try:
+        spec = importlib.util.find_spec("google")
+        where = list(spec.submodule_search_locations or []) if spec else ["not found"]
+    except Exception as e:  # noqa: BLE001
+        where = [repr(e)]
+    lines.append("'google' package location: " + ", ".join(where))
+    st.caption("Diagnostics (send this to whoever is helping you):")
+    st.code("\n".join(lines))
 
 
 @st.cache_resource
@@ -1835,25 +1908,29 @@ def drive_session():
 
 
 def list_drive_folder(session, folder_id):
-    """{filename: file_id} for every file in the folder (pages past the API's 1000-file limit)."""
-    out, token = {}, None
+    """({filename: file_id}, [subfolder names]) for what is directly inside the folder (handles >1000 files)."""
+    out, folders, token = {}, [], None
     while True:
-        params = {"q": f"'{folder_id}' in parents and trashed=false", "fields": "nextPageToken, files(id,name)",
+        params = {"q": f"'{folder_id}' in parents and trashed=false", "fields": "nextPageToken, files(id,name,mimeType)",
                   "pageSize": 1000, "supportsAllDrives": "true", "includeItemsFromAllDrives": "true"}
         if token:
             params["pageToken"] = token
         r = session.get("https://www.googleapis.com/drive/v3/files", params=params, timeout=30)
         r.raise_for_status()
         j = r.json()
-        out.update({f["name"]: f["id"] for f in j.get("files", [])})
+        for f in j.get("files", []):
+            if f.get("mimeType") == "application/vnd.google-apps.folder":
+                folders.append(f["name"])
+            else:
+                out[f["name"]] = f["id"]
         token = j.get("nextPageToken")
         if not token:
-            return out
+            return out, sorted(folders)
 
 
 @st.cache_data(ttl=600, show_spinner="Listing photos in Drive...")
-def drive_index():
-    return list_drive_folder(drive_session(), DRIVE_FOLDER_ID)
+def drive_listing(folder_id):
+    return list_drive_folder(drive_session(), folder_id)
 
 
 @st.cache_resource
@@ -1872,7 +1949,7 @@ def get_images(names):
     """name -> image bytes (Drive: fetched in parallel, cached) or a file path (local folder)."""
     if not DRIVE_FOLDER_ID:
         return {n: str(LOCAL_PHOTO_DIR / n) for n in names if (LOCAL_PHOTO_DIR / n).exists()}
-    index, cache, session = drive_index(), image_cache(), drive_session()
+    index, cache, session = drive_listing(DRIVE_FOLDER_ID)[0], image_cache(), drive_session()
     todo = [n for n in names if n in index and n not in cache]
     if todo:
         with ThreadPoolExecutor(max_workers=8) as ex:
@@ -1891,6 +1968,8 @@ def read_photo_log(path, mtime):  # mtime only makes the cache refresh when the 
     log = log.dropna(subset=["date"])
     log["aquaria_id"] = log["aquaria_id"].str.strip().str.upper()
     log["week"] = log["date"].dt.to_period("W-SUN").dt.start_time
+    # a photo can have several tags, e.g. "film+plastic"; a blank tag counts as "sys"
+    log["tags"] = log["photo_type"].map(lambda t: [x for x in re.split(r"[,;+/&\s]+", t.lower()) if x] or ["sys"])
     log["treatment"] = log["aquaria_id"].map(treat_of)
     log["material"] = log["aquaria_id"].map(mat_of)
     log["replicate"] = log["aquaria_id"].map(rep_of)
@@ -1930,7 +2009,7 @@ def photos_tab():
     top = st.columns([4, 1])
     view = top[0].radio("View", ["One date, all aquaria", "One aquarium over time", "Group over time"], horizontal=True)
     if top[1].button("Reload photo list", use_container_width=True):
-        drive_index.clear()
+        drive_listing.clear()
         st.rerun()
 
     def show(sub, key):
@@ -1941,11 +2020,23 @@ def photos_tab():
         chunk = sub.iloc[(pg - 1) * PHOTOS_PER_PAGE: pg * PHOTOS_PER_PAGE]
         try:
             imgs = get_images(chunk["new_name"].tolist())
-        except ImportError:
-            st.error("The Photos page needs the `google-auth` package. Add it to requirements.txt and reboot.")
+        except ImportError as e:
+            st.error(f"A package the Photos page needs could not be imported: {e}")
+            photo_import_diagnostics()
             return
         except Exception as e:
             st.error(f"Could not load photos from Google Drive: {e}")
+            return
+        if DRIVE_FOLDER_ID and not any(n in imgs for n in chunk["new_name"]):
+            files, subfolders = drive_listing(DRIVE_FOLDER_ID)
+            if subfolders:
+                st.warning("None of these photos are directly inside the Drive folder set in DRIVE_PHOTO_FOLDER_ID. "
+                           f"That folder holds {len(files)} files and these subfolders: {', '.join(subfolders[:10])}. "
+                           "Set DRIVE_PHOTO_FOLDER_ID to the ID of the subfolder that contains the renamed photos "
+                           "(e.g. renamed_small): open it in Drive and copy the text after /folders/ in the address bar.")
+            else:
+                st.warning(f"None of these photos were found in the Drive folder ({len(files)} files there). "
+                           "Check the folder ID and that the renamed photos have finished syncing to Drive.")
             return
         cols = st.columns(4)
         noted = set()  # show each aquarium's weekly observation once per page, not under every photo
@@ -1953,7 +2044,7 @@ def photos_tab():
             with cols[i % 4]:
                 if r["new_name"] in imgs:
                     st.image(imgs[r["new_name"]], use_container_width=True, caption=(
-                        f"{r['aquaria_id']} · {r['material']} {r['replicate']} · {r['date']:%Y-%m-%d} · {r['photo_type']}"))
+                        f"{r['aquaria_id']} · {r['material']} {r['replicate']} · {r['date']:%Y-%m-%d} · {' + '.join(r['tags'])}"))
                 else:
                     st.warning(f"Not found: {r['new_name']}")
                 if (r["aquaria_id"], r["week"]) not in noted:
@@ -1961,13 +2052,22 @@ def photos_tab():
                     for line in obs_by.get((r["aquaria_id"], r["week"]), []):
                         st.info(f"📝 {line}")
 
-    types = sorted(log["photo_type"].unique())
+    st.caption("Photo tags: " + " · ".join(f"**{k}** = {v}" for k, v in PHOTO_TAG_HELP.items()) +
+               ". A photo can have more than one tag (e.g. film + plastic).")
+    types = sorted({t for ts in log["tags"] for t in ts})
+
+    def tag_label(t):
+        return f"{t} – {PHOTO_TAG_HELP[t]}" if t in PHOTO_TAG_HELP else t
+
+    def with_tags(df_, chosen):  # keep a photo if ANY of its tags was selected
+        return df_[df_["tags"].map(lambda ts: any(t in chosen for t in ts))]
+
     if view == "One date, all aquaria":
         d = st.selectbox("Date", sorted(log["date"].dt.date.unique(), reverse=True))
         sub = log[log["date"].dt.date == d]
-        t = st.multiselect("Photo type", types, default=types, key="ph_t1")
+        t = st.multiselect("Photo tags", types, default=types, format_func=tag_label, key="ph_t1")
         tr = st.multiselect("Treatment", sorted(sub["treatment"].unique()), key="ph_tr1")
-        sub = sub[sub["photo_type"].isin(t)]
+        sub = with_tags(sub, t)
         if tr:
             sub = sub[sub["treatment"].isin(tr)]
         show(sub, "ph_p1")
@@ -1975,14 +2075,15 @@ def photos_tab():
         a = st.selectbox("Aquarium", sorted(log["aquaria_id"].unique(), key=id_sort_key))
         sub = log[log["aquaria_id"] == a]
         st.write(f"**{a}** · {treat_of(a)} · {mat_of(a)} {rep_of(a)}")
-        t = st.multiselect("Photo type", types, default=types, key="ph_t2")
-        show(sub[sub["photo_type"].isin(t)], "ph_p2")
+        t = st.multiselect("Photo tags", types, default=types, format_func=tag_label, key="ph_t2")
+        show(with_tags(sub, t), "ph_p2")
     else:
         c1, c2, c3 = st.columns(3)
         tr = c1.multiselect("Treatment", sorted(log["treatment"].unique()), key="ph_tr3")
         ct = c2.multiselect("Contents", sorted(log["material"].unique()), key="ph_ct3")
         rp = c3.multiselect("Replicate", sorted(r for r in log["replicate"].unique() if r), key="ph_rp3")
-        sub = log
+        t = st.multiselect("Photo tags", types, default=types, format_func=tag_label, key="ph_t3")
+        sub = with_tags(log, t)
         if tr:
             sub = sub[sub["treatment"].isin(tr)]
         if ct:
