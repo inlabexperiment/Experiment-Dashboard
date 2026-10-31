@@ -87,7 +87,6 @@ OBS_OPTIONS = {
     "water_clarity": ["Clear", "Slightly cloudy", "Cloudy", "Opaque"],
     "biofilm_thickness": ["Thin", "Moderate", "Thick"],
     "biofilm_coverage": ["<10%", "10-25%", "25-50%", "50-75%", ">75%"],
-    "plant_type": ["Filamentous", "Vascular"],
     "plant_amount": ["Trace", "Some", "Moderate", "Abundant"],
     "plant_form": ["Diffuse", "Clumped"],
 }
@@ -96,10 +95,14 @@ OBS_COLS = ["aquarium_id", "water_clarity", "water_color", "biofilm", "biofilm_t
             "other_obs", "notes"]
 OBS_BOOL_COLS = ["biofilm", "worms", "plants"]
 OBS_TEXT_COLS = [c for c in OBS_COLS[1:] if c not in OBS_BOOL_COLS]
+# The entry table shows plant type as two tick boxes (a tank can have vascular plants AND filamentous algae).
+# In the database it stays the single text column plant_type: "Vascular", "Filamentous" or "Filamentous+Vascular".
+OBS_UI_COLS = [x for c in OBS_COLS for x in (["vascular", "filamentous"] if c == "plant_type" else [c])]
+OBS_UI_BOOL_COLS = OBS_BOOL_COLS + ["vascular", "filamentous"]
 OBS_LABELS = {
     "aquarium_id": "Aquarium", "water_clarity": "Water clarity", "water_color": "Water color",
     "biofilm": "Biofilm", "biofilm_thickness": "Biofilm thickness", "biofilm_coverage": "Biofilm coverage",
-    "biofilm_color": "Biofilm color", "worms": "Worms", "plants": "Plants", "plant_type": "Plant type",
+    "biofilm_color": "Biofilm color", "worms": "Worm casings", "plants": "Plants", "plant_type": "Plant type",
     "plant_size": "Plant size", "plant_amount": "Plant amount", "plant_form": "Filamentous form",
     "other_obs": "Other (insects, plastics...)", "notes": "Notes",
 }
@@ -1579,7 +1582,7 @@ def exclusions_tab():
 
 
 # ----------------------------------------------------------------------------
-# Page: Observations (paper observation sheets: water, biofilm, worms, plants, other)
+# Page: Observations (paper observation sheets: water, biofilm, worm casings, plants, other)
 # ----------------------------------------------------------------------------
 OBS_ALL_COLS = ["id", "obs_date"] + OBS_COLS
 
@@ -1618,8 +1621,9 @@ def obs_summary(r):
     if _flag(r.get("biofilm")) or bio:
         parts.append("Biofilm: " + (", ".join(bio) or "present"))
     if _flag(r.get("worms")):
-        parts.append("Worms present")
-    plant = [str(r[k]) for k in ("plant_type", "plant_size", "plant_amount", "plant_form") if _has(r.get(k))]
+        parts.append("Worm casings present")
+    plant = [str(r[k]).replace("+", " + ") for k in ("plant_type", "plant_size", "plant_amount", "plant_form")
+             if _has(r.get(k))]
     if _flag(r.get("plants")) or plant:
         parts.append("Plants: " + (", ".join(plant) or "present"))
     if _has(r.get("other_obs")):
@@ -1650,13 +1654,14 @@ def build_obs_rows(edited):
         seen.add(aq)
         row = {"aquarium_id": aq}
         for c in OBS_TEXT_COLS:
-            row[c] = _clean(r[c])
+            if c != "plant_type":
+                row[c] = _clean(r[c])
         for c in OBS_BOOL_COLS:
             row[c] = _flag(r[c])
-        if row["plant_form"] and not row["plant_type"]:
-            row["plant_type"] = "Filamentous"          # diffuse/clumped only exists for filamentous algae
-        if row["plant_form"] and row["plant_type"] != "Filamentous":
-            errors.append(f"{aq}: diffuse/clumped only applies to filamentous plants.")
+        vascular, filamentous = _flag(r["vascular"]), _flag(r["filamentous"])
+        if row["plant_form"]:
+            filamentous = True                          # diffuse/clumped only exists for filamentous algae
+        row["plant_type"] = "+".join(n for n, on in (("Filamentous", filamentous), ("Vascular", vascular)) if on) or None
         # filling in a detail counts as ticking its box
         if any(row[c] for c in ("biofilm_thickness", "biofilm_coverage", "biofilm_color")):
             row["biofilm"] = True
@@ -1671,16 +1676,20 @@ OBS_HEADERS = {
     "water_clarity": "💧 Clarity", "water_color": "💧 Color",
     "biofilm": "🦠 Biofilm", "biofilm_thickness": "🦠 Thickness", "biofilm_coverage": "🦠 Coverage",
     "biofilm_color": "🦠 Color", "worms": "🐛 Worms",
-    "plants": "🌿 Plants", "plant_type": "🌿 Type", "plant_size": "🌿 Size", "plant_amount": "🌿 Amount",
+    "plants": "🌿 Plants", "vascular": "🌿 Vascular", "filamentous": "🌿 Filamentous",
+    "plant_size": "🌿 Size", "plant_amount": "🌿 Amount",
     "plant_form": "🌿 Form", "other_obs": "📝 Other", "notes": "📝 Notes",
 }
 OBS_HELP = {
     "water_clarity": "Water clarity", "water_color": "Water color (type it in)",
     "biofilm": "Tick if biofilm is present (filling in any biofilm detail ticks this for you)",
     "biofilm_thickness": "Biofilm thickness", "biofilm_coverage": "Biofilm extent: how much surface it covers",
-    "biofilm_color": "Biofilm color (type it in)", "worms": "Worms present",
+    "biofilm_color": "Biofilm color (type it in)", "worms": "Worm casings seen (the worms themselves are usually not visible)",
     "plants": "Tick if plants/algae are present (filling in any plant detail ticks this for you)",
-    "plant_type": "Filamentous (algae) or vascular", "plant_size": "Size estimate, e.g. 2 cm",
+    "vascular": "Vascular plants present. Also tick Filamentous if both kinds are present",
+    "filamentous": "Filamentous algae present. Also tick Vascular if both kinds are present",
+    "plant_size": ("Size estimate. If both kinds are present, record each separately, e.g. '2 cm (vasc), golf ball "
+                   "(filam)'. Filamentous clumps: marble, golf ball, tennis ball, ..."),
     "plant_amount": "How much is there", "plant_form": "Filamentous algae only: diffuse or clumped",
     "other_obs": "Anything else: midges and other insects, plastics, ...",
     "notes": "Free-text notes (the early open-box sheets go here)",
@@ -1722,22 +1731,30 @@ def obs_entry():
 
     ids = sorted({f"{d}{p}" for d in devs for p in poss} | set(extra) | set(existing["aquarium_id"]), key=id_sort_key)
     base = pd.DataFrame({"aquarium_id": pd.Series(ids, dtype="object")})
-    for c in OBS_COLS[1:]:
-        if c in OBS_BOOL_COLS:
+    for c in OBS_UI_COLS[1:]:
+        if c in OBS_UI_BOOL_COLS:
             base[c] = pd.Series([False] * len(ids), dtype=bool)
         else:
             base[c] = pd.Series([None] * len(ids), dtype="object")
     for _, r in existing.iterrows():
         i = base.index[base["aquarium_id"] == r["aquarium_id"]]
-        for c in OBS_COLS[1:]:
-            base.loc[i, c] = _flag(r[c]) if c in OBS_BOOL_COLS else (str(r[c]) if _has(r[c]) else None)
+        ptype = str(r["plant_type"]).lower() if _has(r["plant_type"]) else ""
+        for c in OBS_UI_COLS[1:]:
+            if c == "vascular":
+                base.loc[i, c] = "vascular" in ptype
+            elif c == "filamentous":
+                base.loc[i, c] = "filamentous" in ptype
+            elif c in OBS_BOOL_COLS:
+                base.loc[i, c] = _flag(r[c])
+            else:
+                base.loc[i, c] = str(r[c]) if _has(r[c]) else None
 
     st.markdown("**2. Fill in what was seen** (Tab / Enter to move)")
     st.caption("A saved row means the aquarium was looked at on this date, so an unticked box means \"not seen\". "
                "For sheets where only unusual aquaria were noted, include just those aquaria. "
                "Filling in a biofilm or plant detail counts as ticking its box, and diffuse/clumped implies filamentous. "
                "The early open-box sheets: put the text in Notes.")
-    st.caption("Columns: 💧 water · 🦠 biofilm · 🐛 worms · 🌿 plants · 📝 other and notes. "
+    st.caption("Columns: 💧 water · 🦠 biofilm · 🐛 worm casings · 🌿 plants · 📝 other and notes. "
                "Hover over a column header for details, or drag its edge to resize it. "
                "An empty cell (shown as None) means nothing was recorded.")
     if len(existing):
@@ -1750,9 +1767,9 @@ def obs_entry():
 
     cfg = {"aquarium_id": _col(st.column_config.SelectboxColumn, "Aquarium", options=ALL_IDS, required=True,
                                width="small", pinned=True, help="Stays in view while you scroll sideways")}
-    for c in OBS_COLS[1:]:
+    for c in OBS_UI_COLS[1:]:
         h, tip = OBS_HEADERS[c], OBS_HELP[c]
-        if c in OBS_BOOL_COLS:
+        if c in OBS_UI_BOOL_COLS:
             cfg[c] = _col(st.column_config.CheckboxColumn, h, default=False, width="medium", help=tip)
         elif c in OBS_OPTIONS:
             cfg[c] = _col(st.column_config.SelectboxColumn, h, options=opts(c), width="medium", help=tip)
@@ -1809,13 +1826,17 @@ def obs_view():
     f1, f2, f3 = st.columns(3)
     aqs = f1.multiselect("Aquaria", sorted(df["aquarium_id"].unique(), key=id_sort_key), key="obs_f_aq")
     trs = f2.multiselect("Treatment", sorted(df["treatment"].unique()), key="obs_f_tr")
-    feats = f3.multiselect("Only rows with", ["Biofilm", "Worms", "Plants"], key="obs_f_feat")
+    has_type = lambda word: (lambda d: d["plant_type"].fillna("").str.contains(word))  # noqa: E731
+    feat_tests = {"Biofilm": lambda d: d["biofilm"], "Worm casings": lambda d: d["worms"],
+                  "Plants": lambda d: d["plants"], "Vascular plants": has_type("Vascular"),
+                  "Filamentous algae": has_type("Filamentous")}
+    feats = f3.multiselect("Only rows with", list(feat_tests), key="obs_f_feat")
     if aqs:
         df = df[df["aquarium_id"].isin(aqs)]
     if trs:
         df = df[df["treatment"].isin(trs)]
     for f in feats:
-        df = df[df[f.lower()]]
+        df = df[feat_tests[f](df)]
     view = df.copy()
     view["obs_date"] = view["obs_date"].dt.date
     view = view[["id", "obs_date", "aquarium_id", "treatment", "material"] + OBS_COLS[1:]]
@@ -1859,7 +1880,7 @@ PHOTOS_PER_PAGE = 24
 # What each photo tag means (shown on the Photos page). Add a tag here when you add it to photo_tools.
 PHOTO_TAG_HELP = {
     "pre": "empty aquaria, before plastics were added",
-    "sys": "systematic weekly/monthly photos (after plastics were added)",
+    "sys": "systematic weekly photos (after plastics were added)",
     "film": "biofilm close-up",
     "plants": "plant or algae close-up",
     "water": "water clarity or color",
