@@ -4,7 +4,8 @@ Aquarium monitoring dashboard (Streamlit + Supabase)
 Pages (sidebar): Dashboard | Enter data | Manual data | Samples | Observations | Photos | Sensor exclusions
 
 Needs, next to this file (in the repo's dashboard/ folder):
-    metadata.csv           columns: Aquaria ID, Device Treatment, Contents, Replicate (Replicate is used by the Samples page)
+    metadata.csv           columns: Aquaria ID, Device Treatment, Contents, Replicate (Replicate is used by the Samples page);
+                           optional: Total ID, Experiment (without an Experiment column it is worked out from the device number)
     sample_analytes.csv    analytes that can be collected, per experiment (Samples page)
     sample_presets.csv     the "what was sampled" choices (Samples page)
     storage_locations.csv  the storage location dropdown (Samples page)
@@ -90,6 +91,7 @@ OBS_OPTIONS = {
     "plant_amount": ["Trace", "Some", "Moderate", "Abundant"],
     "plant_form": ["Diffuse", "Clumped"],
 }
+OBS_TECHS = []  # optional: names that should always be in the "Tech" dropdown, e.g. ["Alex", "Sam"]
 OBS_COLS = ["aquarium_id", "water_clarity", "water_color", "biofilm", "biofilm_thickness", "biofilm_coverage",
             "biofilm_color", "worms", "plants", "plant_type", "plant_size", "plant_amount", "plant_form",
             "other_obs", "notes"]
@@ -189,11 +191,12 @@ def read_metadata(path, mtime):  # mtime is only here so the cache refreshes whe
     missing = [c for c in need if c not in df.columns]
     if missing:
         raise ValueError(f"missing column(s): {', '.join(missing)}")
-    keep = need + (["Replicate"] if "Replicate" in df.columns else [])
+    keep = need + [c for c in ("Replicate", "Total ID", "Experiment") if c in df.columns]
     df = df[keep].fillna("Unknown").apply(lambda s: s.str.strip())
     df["Aquaria ID"] = df["Aquaria ID"].str.upper()
     return {r["Aquaria ID"]: {"treatment": r["Device Treatment"], "material": r["Contents"],
-                              "replicate": r.get("Replicate", "")}
+                              "replicate": r.get("Replicate", ""), "total_id": r.get("Total ID", ""),
+                              "experiment": r.get("Experiment", "")}
             for _, r in df.iterrows()}
 
 
@@ -221,6 +224,34 @@ def mat_of(aq):
 
 def rep_of(aq):
     return META.get(aq, {}).get("replicate", "")
+
+
+def exp_of(aq):
+    """Experiment: the metadata.csv 'Experiment' column if it has one, otherwise worked out from the device number."""
+    e = META.get(aq, {}).get("experiment", "")
+    if e and e != "Unknown":
+        return e
+    dev = int("".join(ch for ch in str(aq) if ch.isdigit()) or 0)
+    return next((name for name, devs in EXPERIMENTS.items() if dev in devs), "Unknown")
+
+
+def exp_short(aq):
+    e = exp_of(aq)
+    return "Macro" if "macro" in e.lower() else "Micro" if "micro" in e.lower() else e
+
+
+def treat_full(aq):
+    """'Macro · Ambient': the treatment always shown with its experiment, so Ambient is never ambiguous."""
+    return f"{exp_short(aq)} · {treat_of(aq)}"
+
+
+def aq_full_label(aq):
+    """Everything in the metadata on one line, so typing any part of it in a dropdown finds the aquarium."""
+    m = META.get(aq, {})
+    parts = [aq, exp_short(aq), treat_of(aq), mat_of(aq), rep_of(aq)]
+    if m.get("total_id") and m["total_id"] != "Unknown":
+        parts.append(m["total_id"])
+    return " · ".join(p for p in parts if p)
 
 
 # ----------------------------------------------------------------------------
@@ -371,6 +402,7 @@ def with_meta(df):
     df["device"] = df["aquarium_id"].astype(str).str.extract(r"(\d+)", expand=False).astype(float).fillna(0).astype(int)
     df["treatment"] = df["aquarium_id"].map(treat_of)
     df["material"] = df["aquarium_id"].map(mat_of)
+    df["experiment"] = df["aquarium_id"].map(exp_short)
     return df
 
 
@@ -1070,7 +1102,7 @@ def manual_tab():
                    "Add it above to see or download those older values.")
     view = df[df["parameter"].isin(params)].copy()
     view["sample_date"] = view["sample_date"].dt.date
-    view = view[["id", "sample_date", "sample_time", "aquarium_id", "treatment", "material", "parameter", "value", "notes"]]
+    view = view[["id", "sample_date", "sample_time", "aquarium_id", "experiment", "treatment", "material", "parameter", "value", "notes"]]
     st.dataframe(view, use_container_width=True, hide_index=True)
     st.download_button("Download table (CSV)", view.to_csv(index=False).encode(), "manual_measurements.csv", "text/csv")
 
@@ -1160,7 +1192,7 @@ def device_of(aq):
 
 
 def aq_label(aq):
-    return f"{aq} · {treat_of(aq)} · {mat_of(aq)} · {rep_of(aq)}"
+    return f"{aq} · {exp_short(aq)} · {treat_of(aq)} · {mat_of(aq)} · {rep_of(aq)}"
 
 
 def timepoint_label(collected, t0):
@@ -1584,7 +1616,7 @@ def exclusions_tab():
 # ----------------------------------------------------------------------------
 # Page: Observations (paper observation sheets: water, biofilm, worm casings, plants, other)
 # ----------------------------------------------------------------------------
-OBS_ALL_COLS = ["id", "obs_date"] + OBS_COLS
+OBS_ALL_COLS = ["id", "obs_date", "tech"] + OBS_COLS
 
 
 def _has(v):
@@ -1606,9 +1638,19 @@ def load_observations(start_d, end_d):
     df = df[OBS_ALL_COLS].copy()
     df["aquarium_id"] = df["aquarium_id"].astype(str).str.strip().str.upper()
     df["obs_date"] = pd.to_datetime(df["obs_date"])
+    df["tech"] = df["tech"].map(lambda t: str(t).strip() if _has(t) else "")
     for c in OBS_BOOL_COLS:
         df[c] = df[c].map(_flag)
     return df
+
+
+def obs_tech_info():
+    """(names of everyone who has saved observations, whether any old sheets have no name)."""
+    try:
+        allobs = load_observations("1900-01-01", "2999-12-31")
+    except Exception:  # noqa: BLE001
+        return [], False
+    return sorted({t for t in allobs["tech"] if t}, key=str.lower), bool((allobs["tech"] == "").any())
 
 
 def obs_summary(r):
@@ -1712,6 +1754,20 @@ def obs_entry():
     c1, _ = st.columns([1, 4])
     obs_date = c1.date_input("Date observed", value=now_local_date(), key="obs_entry_date")
 
+    names, has_unnamed = obs_tech_info()
+    known = sorted(set(OBS_TECHS) | set(names), key=str.lower)
+    OLD_SHEETS, NEW_TECH = "(old sheets - no name recorded)", "➕ Someone new..."
+    t1, t2, _ = st.columns([2, 2, 3])
+    pick = t1.selectbox("Tech (who made these observations)",
+                        known + ([OLD_SHEETS] if has_unnamed else []) + [NEW_TECH], key="obs_tech_pick")
+    tech = ""
+    if pick == NEW_TECH:
+        typed = t2.text_input("Name", key="obs_tech_new").strip()
+        tech = next((k for k in known if k.lower() == typed.lower()), typed)   # reuse an existing spelling
+    elif pick != OLD_SHEETS:
+        tech = pick
+    tech_missing = pick == NEW_TECH and not tech
+
     st.markdown("**1. Choose the aquaria on this sheet** (you can add or remove rows in the table below)")
     b = st.columns([2, 2, 2, 1, 1])
     b[0].button("Monitoring tanks (C)", on_click=set_obs_devices, args=(DEVICES, ["C"]), use_container_width=True, key="ob_b0")
@@ -1724,10 +1780,15 @@ def obs_entry():
     extra = m3.multiselect("Extra individual aquaria", ALL_IDS, key="obs_extra")
 
     try:
-        existing = load_observations(str(obs_date), str(obs_date))
+        day = load_observations(str(obs_date), str(obs_date))
     except Exception as e:
         st.error(f"Could not load existing observations: {e}")
         return
+    existing = day.iloc[0:0] if tech_missing else day[day["tech"] == tech]   # each person has their own sheet
+    others = day[day["tech"] != tech] if not tech_missing else day
+    if len(others):
+        who = ", ".join(f"{t or 'no name recorded'} ({n} aquaria)" for t, n in others.groupby("tech").size().items())
+        st.caption(f"Also saved for {obs_date}: {who}. Saving here only changes {tech or 'this person'}'s sheet.")
 
     ids = sorted({f"{d}{p}" for d in devs for p in poss} | set(extra) | set(existing["aquarium_id"]), key=id_sort_key)
     base = pd.DataFrame({"aquarium_id": pd.Series(ids, dtype="object")})
@@ -1758,8 +1819,8 @@ def obs_entry():
                "Hover over a column header for details, or drag its edge to resize it. "
                "An empty cell (shown as None) means nothing was recorded.")
     if len(existing):
-        st.caption(f"{len(existing)} aquaria already saved for {obs_date}. They are shown below; "
-                   "saving replaces everything for this date with what is in the table.")
+        st.caption(f"{len(existing)} aquaria already saved for {obs_date} by {tech or 'no name recorded'}. They are shown "
+                   "below; saving replaces that sheet with what is in the table.")
 
     def opts(col):
         extra_vals = [v for v in base[col].dropna().unique() if v not in OBS_OPTIONS[col]]
@@ -1777,26 +1838,30 @@ def obs_entry():
             cfg[c] = _col(st.column_config.TextColumn, h, max_chars=500, width="large", help=tip)
         else:
             cfg[c] = _col(st.column_config.TextColumn, h, max_chars=60, width="medium", help=tip)
-    sig = hashlib.md5(("|".join(ids) + str(obs_date)).encode()).hexdigest()[:10]
+    sig = hashlib.md5(("|".join(ids) + str(obs_date) + tech).encode()).hexdigest()[:10]
     edited = st.data_editor(base, key=f"obs_sheet_{sig}_{st.session_state.get('obs_save_n', 0)}",
                             num_rows="dynamic", hide_index=True, use_container_width=True, column_config=cfg)
 
     allow_empty = False
     if len(existing):
-        allow_empty = st.checkbox("Allow saving an empty sheet (this DELETES all observations for this date)")
+        allow_empty = st.checkbox("Allow saving an empty sheet (this DELETES the observations saved by "
+                                  f"{tech or 'no name recorded'} for this date)")
 
     if st.button("Save observations", type="primary"):
         rows, errors = build_obs_rows(edited)
+        if tech_missing:
+            errors.append("Choose who made these observations (or type a new name) before saving.")
         if errors:
             st.error(" ".join(sorted(set(errors))))
         elif not rows and not allow_empty:
             st.warning("There are no aquaria to save.")
         else:
             try:
-                n = rpc("save_observations", {"p_date": str(obs_date), "p_rows": rows})
+                n = rpc("save_observations", {"p_date": str(obs_date), "p_tech": tech, "p_rows": rows})
                 load_observations.clear()
                 st.session_state["obs_save_n"] = st.session_state.get("obs_save_n", 0) + 1
-                st.session_state["flash_obs"] = f"Saved observations for {n} aquaria on {obs_date}."
+                st.session_state["flash_obs"] = (f"Saved observations for {n} aquaria on {obs_date}"
+                                                 + (f" ({tech})." if tech else "."))
                 st.rerun()
             except RuntimeError as e:
                 st.error(str(e))
@@ -1821,25 +1886,31 @@ def obs_view():
         st.info("No observations saved for this date range.")
         return
     df = df.copy()
+    df["experiment"] = df["aquarium_id"].map(exp_short)
     df["treatment"] = df["aquarium_id"].map(treat_of)
     df["material"] = df["aquarium_id"].map(mat_of)
-    f1, f2, f3 = st.columns(3)
+    df["treatment_full"] = df["aquarium_id"].map(treat_full)
+    f1, f2, f3, f4 = st.columns(4)
     aqs = f1.multiselect("Aquaria", sorted(df["aquarium_id"].unique(), key=id_sort_key), key="obs_f_aq")
-    trs = f2.multiselect("Treatment", sorted(df["treatment"].unique()), key="obs_f_tr")
+    trs = f2.multiselect("Treatment", sorted(df["treatment_full"].unique()), key="obs_f_tr")
+    techs = f3.multiselect("Tech", sorted(df["tech"].unique(), key=str.lower),
+                           format_func=lambda t: t or "(no name recorded)", key="obs_f_tech")
     has_type = lambda word: (lambda d: d["plant_type"].fillna("").str.contains(word))  # noqa: E731
     feat_tests = {"Biofilm": lambda d: d["biofilm"], "Worm casings": lambda d: d["worms"],
                   "Plants": lambda d: d["plants"], "Vascular plants": has_type("Vascular"),
                   "Filamentous algae": has_type("Filamentous")}
-    feats = f3.multiselect("Only rows with", list(feat_tests), key="obs_f_feat")
+    feats = f4.multiselect("Only rows with", list(feat_tests), key="obs_f_feat")
     if aqs:
         df = df[df["aquarium_id"].isin(aqs)]
     if trs:
-        df = df[df["treatment"].isin(trs)]
+        df = df[df["treatment_full"].isin(trs)]
+    if techs:
+        df = df[df["tech"].isin(techs)]
     for f in feats:
         df = df[feat_tests[f](df)]
     view = df.copy()
     view["obs_date"] = view["obs_date"].dt.date
-    view = view[["id", "obs_date", "aquarium_id", "treatment", "material"] + OBS_COLS[1:]]
+    view = view[["id", "obs_date", "tech", "aquarium_id", "experiment", "treatment", "material"] + OBS_COLS[1:]]
     st.dataframe(view, use_container_width=True, hide_index=True)
     st.download_button("Download table (CSV)", view.to_csv(index=False).encode(), "observations.csv", "text/csv")
     if IS_EDITOR:
@@ -1991,7 +2062,8 @@ def read_photo_log(path, mtime):  # mtime only makes the cache refresh when the 
     log["week"] = log["date"].dt.to_period("W-SUN").dt.start_time
     # a photo can have several tags, e.g. "film+plastic"; a blank tag counts as "sys"
     log["tags"] = log["photo_type"].map(lambda t: [x for x in re.split(r"[,;+/&\s]+", t.lower()) if x] or ["sys"])
-    log["treatment"] = log["aquaria_id"].map(treat_of)
+    log["experiment"] = log["aquaria_id"].map(exp_short)
+    log["treatment"] = log["aquaria_id"].map(treat_full)      # e.g. "Macro · Ambient": never just "Ambient"
     log["material"] = log["aquaria_id"].map(mat_of)
     log["replicate"] = log["aquaria_id"].map(rep_of)
     return log
@@ -2015,17 +2087,47 @@ def photos_tab():
         st.info("No renamed photos in the log yet.")
         return
 
+    from collections import Counter
+    tag_counts = Counter(t for ts in log["tags"] for t in ts)
+    st.caption(f"Photo log: {PHOTO_LOG_FILE.parent.name}/{PHOTO_LOG_FILE.name} · {len(log)} photos · latest "
+               f"{log['date'].max():%Y-%m-%d} · tags: " + ", ".join(f"{t} {n}" for t, n in sorted(tag_counts.items())))
+    if DRIVE_FOLDER_ID:
+        try:
+            on_drive = {n for n in drive_listing(DRIVE_FOLDER_ID)[0] if n.lower().endswith((".jpg", ".jpeg"))}
+            unknown = on_drive - set(log["new_name"])
+            if unknown:
+                st.warning(f"{len(unknown)} photos in the Drive folder are not in the photo log the app is reading "
+                           f"({PHOTO_LOG_FILE.parent.name}/{PHOTO_LOG_FILE.name}), so they can't be shown. Commit the "
+                           "latest photo_log.csv to GitHub (to the same folder as app.py), then wait for the app to redeploy.")
+        except Exception:  # noqa: BLE001 - Drive problems are reported when the photos load
+            pass
+
     # observations from the same Monday-Sunday week as a photo are shown beside it
-    obs_by = {}
+    obs_by, techs = {}, []
     try:
         obs = load_observations("1900-01-01", "2999-12-31")
+        techs = sorted({t for t in obs["tech"] if t}, key=str.lower)
         for _, r in obs.iterrows():
             text = obs_summary(r)
             if text:
                 wk = r["obs_date"].to_period("W-SUN").start_time
-                obs_by.setdefault((r["aquarium_id"], wk), []).append(f"{r['obs_date']:%b %d}: {text}")
+                obs_by.setdefault((r["aquarium_id"], wk), []).append((r["tech"], r["obs_date"], text))
     except Exception as e:
         st.caption(f"Observations could not be loaded ({e}).")
+
+    # each person's notes get their own colour; every note starts with the aquarium it is about
+    boxes, marks = [st.info, st.success, st.warning], ["🟦", "🟩", "🟨"]
+
+    def show_note(aq, tech, d, text):
+        body = f"📝 **{aq}**" + (f" · {tech}" if tech else "") + f" · {d:%b %d}: {text}"
+        if tech:
+            boxes[techs.index(tech) % 3](body)
+        else:
+            st.markdown("> " + body)
+
+    if obs_by:
+        st.caption("Observation notes (📝) appear under the first photo of the aquarium they describe, for the same week."
+                   + (" Colors: " + " · ".join(f"{marks[i % 3]} {t}" for i, t in enumerate(techs)) if techs else ""))
 
     top = st.columns([4, 1])
     view = top[0].radio("View", ["One date, all aquaria", "One aquarium over time", "Group over time"], horizontal=True)
@@ -2034,6 +2136,9 @@ def photos_tab():
         st.rerun()
 
     def show(sub, key):
+        if sub.empty:
+            st.info("No photos match these filters.")
+            return
         sub = sub.sort_values(["date", "aquaria_id", "new_name"]).reset_index(drop=True)
         pages = max(1, -(-len(sub) // PHOTOS_PER_PAGE))
         pg = st.number_input("Page", 1, pages, 1, key=key) if pages > 1 else 1
@@ -2065,13 +2170,15 @@ def photos_tab():
             with cols[i % 4]:
                 if r["new_name"] in imgs:
                     st.image(imgs[r["new_name"]], use_container_width=True, caption=(
-                        f"{r['aquaria_id']} · {r['material']} {r['replicate']} · {r['date']:%Y-%m-%d} · {' + '.join(r['tags'])}"))
+                        f"{r['aquaria_id']} · {r['treatment']} · {r['material']} {r['replicate']} · "
+                        f"{r['date']:%Y-%m-%d} · {' + '.join(r['tags'])}"))
                 else:
                     st.warning(f"Not found: {r['new_name']}")
                 if (r["aquaria_id"], r["week"]) not in noted:
                     noted.add((r["aquaria_id"], r["week"]))
-                    for line in obs_by.get((r["aquaria_id"], r["week"]), []):
-                        st.info(f"📝 {line}")
+                    for tech_, d_, text_ in sorted(obs_by.get((r["aquaria_id"], r["week"]), []),
+                                                   key=lambda x: (x[0].lower(), x[1])):
+                        show_note(r["aquaria_id"], tech_, d_, text_)
 
     st.caption("Photo tags: " + " · ".join(f"**{k}** = {v}" for k, v in PHOTO_TAG_HELP.items()) +
                ". A photo can have more than one tag (e.g. film + plastic).")
@@ -2080,31 +2187,36 @@ def photos_tab():
     def tag_label(t):
         return f"{t} – {PHOTO_TAG_HELP[t]}" if t in PHOTO_TAG_HELP else t
 
-    def with_tags(df_, chosen):  # keep a photo if ANY of its tags was selected
+    def with_tags(df_, chosen):  # keep a photo if ANY of its tags was selected; nothing selected = all
+        if not chosen:
+            return df_
         return df_[df_["tags"].map(lambda ts: any(t in chosen for t in ts))]
 
     if view == "One date, all aquaria":
         d = st.selectbox("Date", sorted(log["date"].dt.date.unique(), reverse=True))
         sub = log[log["date"].dt.date == d]
-        t = st.multiselect("Photo tags", types, default=types, format_func=tag_label, key="ph_t1")
+        t = st.multiselect("Photo tags (empty = all)", types, format_func=tag_label, key="ph_t1")
         tr = st.multiselect("Treatment", sorted(sub["treatment"].unique()), key="ph_tr1")
         sub = with_tags(sub, t)
         if tr:
             sub = sub[sub["treatment"].isin(tr)]
         show(sub, "ph_p1")
     elif view == "One aquarium over time":
-        a = st.selectbox("Aquarium", sorted(log["aquaria_id"].unique(), key=id_sort_key))
+        a = st.selectbox("Aquarium (click and type to search by ID, experiment, treatment, contents, replicate...)",
+                         sorted(log["aquaria_id"].unique(), key=id_sort_key), format_func=aq_full_label)
         sub = log[log["aquaria_id"] == a]
-        st.write(f"**{a}** · {treat_of(a)} · {mat_of(a)} {rep_of(a)}")
-        t = st.multiselect("Photo tags", types, default=types, format_func=tag_label, key="ph_t2")
+        st.write(f"**{a}** · {exp_of(a)} · {treat_of(a)} · {mat_of(a)} {rep_of(a)}")
+        t = st.multiselect("Photo tags (empty = all)", types, format_func=tag_label, key="ph_t2")
         show(with_tags(sub, t), "ph_p2")
     else:
-        c1, c2, c3 = st.columns(3)
-        tr = c1.multiselect("Treatment", sorted(log["treatment"].unique()), key="ph_tr3")
-        ct = c2.multiselect("Contents", sorted(log["material"].unique()), key="ph_ct3")
-        rp = c3.multiselect("Replicate", sorted(r for r in log["replicate"].unique() if r), key="ph_rp3")
-        t = st.multiselect("Photo tags", types, default=types, format_func=tag_label, key="ph_t3")
-        sub = with_tags(log, t)
+        c1, c2, c3, c4 = st.columns(4)
+        ex = c1.multiselect("Experiment", sorted(log["experiment"].unique()), key="ph_ex3")
+        base = log[log["experiment"].isin(ex)] if ex else log
+        tr = c2.multiselect("Treatment", sorted(base["treatment"].unique()), key="ph_tr3")
+        ct = c3.multiselect("Contents", sorted(base["material"].unique()), key="ph_ct3")
+        rp = c4.multiselect("Replicate", sorted(r for r in base["replicate"].unique() if r), key="ph_rp3")
+        t = st.multiselect("Photo tags (empty = all)", types, format_func=tag_label, key="ph_t3")
+        sub = with_tags(base, t)
         if tr:
             sub = sub[sub["treatment"].isin(tr)]
         if ct:
