@@ -1,0 +1,81 @@
+﻿Aquaria ID,Device Treatment,Contents,Replicate,Total ID,Simple Contents,Experiment
+1A,High Temperature,PS Bead,R1,PS Bead R1,PS,Microplastics
+1B,High Temperature,Water,R1,Water R1,Water,Microplastics
+1C,High Temperature,Monitoring,R1,Monitoring R1,Monitoring,Microplastics
+1D,High Temperature,PET Fiber,R1,PET Fiber R1,PET,Microplastics
+1E,High Temperature,Water,R2,Water R2,Water,Microplastics
+1F,High Temperature,Mixed MP,R1,Mixed MPs R1,Mixed MP,Microplastics
+1G,High Temperature,PET Fiber,R2,PET Fiber R2,PET,Microplastics
+1H,High Temperature,PE Fragment,R1,PE Fragment R1,PE,Microplastics
+1I,High Temperature,Glass Bead,R1,Nonplastic (Glass Beads) R1,Glass,Microplastics
+1J,High Temperature,PS Bead,R2,PS Bead R2,PS,Microplastics
+2A,High Temperature,PE Fragment,R2,PE Fragment R2,PE,Microplastics
+2B,High Temperature,PS Bead,R3,PS Bead R3,PS,Microplastics
+2C,High Temperature,Monitoring,R2,Monitoring R2,Monitoring,Microplastics
+2D,High Temperature,Mixed MP,R2,Mixed MPs R2,Mixed MP,Microplastics
+2E,High Temperature,Glass Bead,R2,Nonplastic (Glass Beads) R2,Glass,Microplastics
+2F,High Temperature,PET Fiber,R3,PET Fiber R3,PET,Microplastics
+2G,High Temperature,Water,R3,Water R3,Water,Microplastics
+2H,High Temperature,Mixed MP,R3,Mixed MPs R3,Mixed MP,Microplastics
+2I,High Temperature,PE Fragment,R3,PE Fragment R3,PE,Microplastics
+2J,High Temperature,Glass Bead,R3,Nonplastic (Glass Beads) R3,Glass,Microplastics
+3A,Ambient,PET Fiber,R1,PEt Fiber R1,PET,Microplastics
+3B,Ambient,Mixed MP,R1,Mixed R1,Mixed MP,Microplastics
+3C,Ambient,Monitoring,R1,Monitoring R1,Monitoring,Microplastics
+3D,Ambient,Glass Bead,R1,Nonplastic R1,Glass,Microplastics
+3E,Ambient,PE Fragment,R1,PE Fragment R1,PE,Microplastics
+3F,Ambient,Water,R1,Water R1,Water,Microplastics
+3G,Ambient,PS Bead,R1,PS Bead R1,PS,Microplastics
+3H,Ambient,Glass Bead,R2,Nonplastic R2,Glass,Microplastics
+3I,Ambient,PET Fiber,R2,PET Fiber R2,PET,Microplastics
+3J,Ambient,Mixed MP,R2,Mixed R2,Mixed MP,Microplastics
+4A,Ambient,PS Bead,R2,PS Bead R2,PS,Microplastics
+4B,Ambient,PE Fragment,R2,PE Fragment R2,PE,Microplastics
+4C,Ambient,Monitoring,R2,Monitoring R2,Monitoring,Microplastics
+4D,Ambient,Water,R2,Water R2,Water,Microplastics
+4E,Ambient,PE Fragment,R3,PE Fragment R3,PE,Microplastics
+4F,Ambient,Water,R3,Water R3,Water,Microplastics
+4G,Ambient,Mixed MP,R3,Mixed R3,Mixed MP,Microplastics
+4H,Ambient,PS Bead,R3,PS Bead R3,PS,Microplastics
+4I,Ambient,Glass Bead,R3,Nonplastic R3,Glass,Microplastics
+4J,Ambient,PET Fiber,R3,PET Fiber R3,PET,Microplastics
+5A,CO2 + High Temperature,PP,R1,PP R1,PP,Macroplastics
+5B,CO2 + High Temperature,Water,R1,Water R1,Water,Macroplastics
+5C,CO2 + High Temperature,Monitoring,R1,Monitoring R1,Monitoring,Macroplastics
+5D,CO2 + High Temperature,CA,R1,CA R1,CA,Macroplastics
+5E,CO2 + High Temperature,Mixed,R1,Mixed R1,Mixed,Macroplastics
+5F,CO2 + High Temperature,PP,R2,PP R2,PP,Macroplastics
+5G,CO2 + High Temperature,Wood,R1,Wood R1,Wood,Macroplastics
+5H,CO2 + High Temperature,CA,R2,CA R2,CA,Macroplastics
+5I,CO2 + High Temperature,Water,R2,Water R2,Water,Macroplastics
+5J,CO2 + High Temperature,PS,R1,PS R1,PS,Macroplastics
+6A,CO2 + High Temperature,PS,R2,PS R2,PS,Macroplastics
+6B,CO2 + High Temperature,PP,R3,PP R3,PP,Macroplastics
+6C,CO2 + High Temperature,Monitoring,R2,Monitoring R2,Monitoring,Macroplastics
+6D,CO2 + High Temperature,Water,R3,Water R3,Water,Macroplastics
+6E,CO2 + High Temperature,CA,R3,CA R3,CA,Macroplastics
+6F,CO2 + High Temperature,Mixed,R2,Mixed R2,Mixed,Macroplastics
+6G,CO2 + High Temperature,Wood,R2,Wood R2,Wood,Macroplastics
+6H,CO2 + High Temperature,PS,R3,PS R3,PS,Macroplastics
+6I,CO2 + High Temperature,Wood,R3,Wood R3,Wood,Macroplastics
+6J,CO2 + High Temperature,Mixed,R3,Mixed R3,Mixed,Macroplastics
+7A,Ambient,Wood,R1,Wood R1,Wood,Macroplastics
+7B,Ambient,CA,R1,CA R1,CA,Macroplastics
+7C,Ambient,Monitoring,R1,Monitoring R1,Monitoring,Macroplastics
+7D,Ambient,Mixed,R1,Mixed R1,Mixed,Macroplastics
+7E,Ambient,PS,R1,PS R1,PS,Macroplastics
+7F,Ambient,Wood,R2,Wood R2,Wood,Macroplastics
+7G,Ambient,CA,R2,CA R2,CA,Macroplastics
+7H,Ambient,PP,R1,PP R1,PP,Macroplastics
+7I,Ambient,Mixed,R2,Mixed R2,Mixed,Macroplastics
+7J,Ambient,Water,R1,Water R1,Water,Macroplastics
+8A,Ambient,CA,R3,CA R3,CA,Macroplastics
+8B,Ambient,Water,R2,Water R2,Water,Macroplastics
+8C,Ambient,Monitoring,R2,Monitoring R2,Monitoring,Macroplastics
+8D,Ambient,PS,R2,PS R2,PS,Macroplastics
+8E,Ambient,Mixed,R3,Mixed R3,Mixed,Macroplastics
+8F,Ambient,PP,R2,PP R2,PP,Macroplastics
+8G,Ambient,Wood,R3,Wood R3,Wood,Macroplastics
+8H,Ambient,PS,R3,PS R3,PS,Macroplastics
+8I,Ambient,Water,R3,Water R3,Water,Macroplastics
+8J,Ambient,PP,R3,PP R3,PP,Macroplastics
