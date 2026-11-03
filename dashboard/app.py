@@ -2167,7 +2167,7 @@ def photos_tab():
     def panel():
         try:
             return st.container(border=True)
-        except TypeError:  # older Streamlit without bordered containers
+        except Exception:
             return st.container()
 
     def week_text(wk):
