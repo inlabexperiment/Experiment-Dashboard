@@ -2126,26 +2126,86 @@ def photos_tab():
             st.markdown("> " + body)
 
     if obs_by:
-        st.caption("Observation notes (📝) appear under the first photo of the aquarium they describe, for the same week."
+        st.caption("Each box holds photos together with the observation notes (📝) from the same Monday-Sunday week; "
+                   "every note starts with the aquarium it is about."
                    + (" Colors: " + " · ".join(f"{marks[i % 3]} {t}" for i, t in enumerate(techs)) if techs else ""))
 
-    top = st.columns([4, 1])
+    top = st.columns([4, 1, 1])
     view = top[0].radio("View", ["One date, all aquaria", "One aquarium over time", "Group over time"], horizontal=True)
-    if top[1].button("Reload photo list", use_container_width=True):
+    newest = top[1].checkbox("Newest first", key="ph_newest")
+    if top[2].button("Reload photo list", use_container_width=True):
         drive_listing.clear()
         st.rerun()
 
-    def show(sub, key):
+    def tag_rank(tags):  # within a day: "pre" first, then the systematic photos, then close-ups
+        return 0 if "pre" in tags else 1 if "sys" in tags else 2
+
+    def panel():
+        try:
+            return st.container(border=True)
+        except TypeError:  # older Streamlit without bordered containers
+            return st.container()
+
+    def week_text(wk):
+        return f"{wk:%b %d} – {wk + pd.Timedelta(days=6):%b %d, %Y}"
+
+    def show(sub, key, group, extra_aq=None):
+        """Photos in sections (one week / one aquarium), each box holding its own notes then its photos in rows."""
         if sub.empty:
             st.info("No photos match these filters.")
             return
-        sub = sub.sort_values(["date", "aquaria_id", "new_name"]).reset_index(drop=True)
-        pages = max(1, -(-len(sub) // PHOTOS_PER_PAGE))
-        pg = st.number_input("Page", 1, pages, 1, key=key) if pages > 1 else 1
-        st.caption(f"{len(sub)} photos")
-        chunk = sub.iloc[(pg - 1) * PHOTOS_PER_PAGE: pg * PHOTOS_PER_PAGE]
+        aq_order = {a: i for i, a in enumerate(sorted(log["aquaria_id"].unique(), key=id_sort_key))}
+        sub = sub.assign(_aq=sub["aquaria_id"].map(aq_order), _tag=sub["tags"].map(tag_rank))
+        asc = not newest
+        if group == "week":
+            keys = ["week"]
+            order, ascending = ["week", "_aq", "date", "_tag", "new_name"], [asc, True, asc, True, True]
+        elif group == "aquarium":
+            keys = ["aquaria_id"]
+            order, ascending = ["_aq", "date", "_tag", "new_name"], [True, asc, True, True]
+        else:  # one section per aquarium per week
+            keys = ["aquaria_id", "week"]
+            order, ascending = ["_aq", "week", "date", "_tag", "new_name"], [True, asc, asc, True, True]
+        sub = sub.sort_values(order, ascending=ascending)
+
+        sections = []
+        for _, g in sub.groupby(keys, sort=False):
+            first = g.iloc[0]
+            if group == "week":
+                title = f"Week of {week_text(first['week'])}"
+            else:
+                title = f"{first['aquaria_id']} · {first['treatment']} · {first['material']} {first['replicate']}"
+                if group == "aquarium_week":
+                    title += f" · week of {week_text(first['week'])}"
+            title += f"  ({len(g)} photo{'s' if len(g) != 1 else ''})"
+            notes = []
+            for aq_, wk_ in g[["aquaria_id", "week"]].drop_duplicates().itertuples(index=False):
+                notes += [(aq_,) + n for n in obs_by.get((aq_, wk_), [])]
+            notes.sort(key=lambda x: (aq_order.get(x[0], 0), x[1].lower(), x[2]))
+            sections.append((title, g, notes, first["week"]))
+        if extra_aq:  # weeks that have notes for this aquarium but no photos still get a box, so no note goes missing
+            have = {sec[3] for sec in sections}
+            for (aq_, wk_), lst in obs_by.items():
+                if aq_ == extra_aq and wk_ not in have:
+                    notes = sorted(((aq_,) + n for n in lst), key=lambda x: (x[1].lower(), x[2]))
+                    sections.append((f"Week of {week_text(wk_)}  (no photos this week)", sub.iloc[0:0], notes, wk_))
+            sections.sort(key=lambda sec: sec[3], reverse=newest)
+
+        pages, cur, n = [], [], 0  # pages hold whole sections, so a section is never split across pages
+        for sec in sections:
+            if cur and n + len(sec[1]) > PHOTOS_PER_PAGE:
+                pages.append(cur)
+                cur, n = [], 0
+            cur.append(sec)
+            n += len(sec[1])
+        pages.append(cur)
+        pg = st.number_input("Page", 1, len(pages), 1, key=key) if len(pages) > 1 else 1
+        st.caption(f"{len(sub)} photos" + (f" · page {pg} of {len(pages)}" if len(pages) > 1 else "")
+                   + (" · newest first" if newest else " · oldest first"))
+        page = pages[pg - 1]
+        names = [n_ for _, g, _, _ in page for n_ in g["new_name"]]
         try:
-            imgs = get_images(chunk["new_name"].tolist())
+            imgs = get_images(names)
         except ImportError as e:
             st.error(f"A package the Photos page needs could not be imported: {e}")
             photo_import_diagnostics()
@@ -2153,7 +2213,7 @@ def photos_tab():
         except Exception as e:
             st.error(f"Could not load photos from Google Drive: {e}")
             return
-        if DRIVE_FOLDER_ID and not any(n in imgs for n in chunk["new_name"]):
+        if DRIVE_FOLDER_ID and names and not any(n_ in imgs for n_ in names):
             files, subfolders = drive_listing(DRIVE_FOLDER_ID)
             if subfolders:
                 st.warning("None of these photos are directly inside the Drive folder set in DRIVE_PHOTO_FOLDER_ID. "
@@ -2164,21 +2224,21 @@ def photos_tab():
                 st.warning(f"None of these photos were found in the Drive folder ({len(files)} files there). "
                            "Check the folder ID and that the renamed photos have finished syncing to Drive.")
             return
-        cols = st.columns(4)
-        noted = set()  # show each aquarium's weekly observation once per page, not under every photo
-        for i, r in chunk.iterrows():
-            with cols[i % 4]:
-                if r["new_name"] in imgs:
-                    st.image(imgs[r["new_name"]], use_container_width=True, caption=(
-                        f"{r['aquaria_id']} · {r['treatment']} · {r['material']} {r['replicate']} · "
-                        f"{r['date']:%Y-%m-%d} · {' + '.join(r['tags'])}"))
-                else:
-                    st.warning(f"Not found: {r['new_name']}")
-                if (r["aquaria_id"], r["week"]) not in noted:
-                    noted.add((r["aquaria_id"], r["week"]))
-                    for tech_, d_, text_ in sorted(obs_by.get((r["aquaria_id"], r["week"]), []),
-                                                   key=lambda x: (x[0].lower(), x[1])):
-                        show_note(r["aquaria_id"], tech_, d_, text_)
+        for title, g, notes, _ in page:
+            with panel():
+                st.markdown(f"**{title}**")
+                for aq_, tech_, d_, text_ in notes:
+                    show_note(aq_, tech_, d_, text_)
+                for i0 in range(0, len(g), 4):  # a fresh row of columns each time, so photos read left-to-right
+                    cols = st.columns(4)
+                    for c, (_, r) in zip(cols, g.iloc[i0:i0 + 4].iterrows()):
+                        with c:
+                            if r["new_name"] in imgs:
+                                st.image(imgs[r["new_name"]], use_container_width=True, caption=(
+                                    f"{r['aquaria_id']} · {r['treatment']} · {r['material']} {r['replicate']} · "
+                                    f"{r['date']:%Y-%m-%d} · {' + '.join(r['tags'])}"))
+                            else:
+                                st.warning(f"Not found: {r['new_name']}")
 
     st.caption("Photo tags: " + " · ".join(f"**{k}** = {v}" for k, v in PHOTO_TAG_HELP.items()) +
                ". A photo can have more than one tag (e.g. film + plastic).")
@@ -2200,14 +2260,14 @@ def photos_tab():
         sub = with_tags(sub, t)
         if tr:
             sub = sub[sub["treatment"].isin(tr)]
-        show(sub, "ph_p1")
+        show(sub, "ph_p1", "aquarium")
     elif view == "One aquarium over time":
         a = st.selectbox("Aquarium (click and type to search by ID, experiment, treatment, contents, replicate...)",
                          sorted(log["aquaria_id"].unique(), key=id_sort_key), format_func=aq_full_label)
         sub = log[log["aquaria_id"] == a]
         st.write(f"**{a}** · {exp_of(a)} · {treat_of(a)} · {mat_of(a)} {rep_of(a)}")
         t = st.multiselect("Photo tags (empty = all)", types, format_func=tag_label, key="ph_t2")
-        show(with_tags(sub, t), "ph_p2")
+        show(with_tags(sub, t), "ph_p2", "week", extra_aq=a)
     else:
         c1, c2, c3, c4 = st.columns(4)
         ex = c1.multiselect("Experiment", sorted(log["experiment"].unique()), key="ph_ex3")
@@ -2223,7 +2283,9 @@ def photos_tab():
             sub = sub[sub["material"].isin(ct)]
         if rp:
             sub = sub[sub["replicate"].isin(rp)]
-        show(sub, "ph_p3")
+        by = st.radio("Group photos by", ["Week (compare tanks at the same time)", "Aquarium (each tank's own timeline)"],
+                      horizontal=True, key="ph_by3")
+        show(sub, "ph_p3", "week" if by.startswith("Week") else "aquarium_week")
 
 
 # ----------------------------------------------------------------------------
