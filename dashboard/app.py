@@ -112,6 +112,7 @@ OBS_LABELS = {
 DEVICES = list(range(1, 9))
 POSITIONS = list("ABCDEFGHIJ")
 ALL_IDS = [f"{d}{p}" for d in DEVICES for p in POSITIONS]
+REPL_ID = "REPL"  # replenishment water: probe readings of the water added to the aquaria (external to the experiment)
 CO2_DEVICES = [2, 4, 5, 7]
 TEMP_COLS = [f"temp_{d}c" for d in DEVICES]
 CO2_COLS = [f"co2_{d}c" for d in CO2_DEVICES]
@@ -215,19 +216,25 @@ else:
 
 
 def treat_of(aq):
+    if aq == REPL_ID:
+        return "Replenishment water"
     return META.get(aq, {}).get("treatment", "Unknown")
 
 
 def mat_of(aq):
+    if aq == REPL_ID:
+        return "—"
     return META.get(aq, {}).get("material", "Unknown")
 
 
 def rep_of(aq):
-    return META.get(aq, {}).get("replicate", "")
+    return "" if aq == REPL_ID else META.get(aq, {}).get("replicate", "")
 
 
 def exp_of(aq):
     """Experiment: the metadata.csv 'Experiment' column if it has one, otherwise worked out from the device number."""
+    if aq == REPL_ID:
+        return "External"
     e = META.get(aq, {}).get("experiment", "")
     if e and e != "Unknown":
         return e
@@ -344,7 +351,7 @@ def bucket_label(sec):
 
 
 def id_sort_key(a):
-    return (int(a[0]), a[1:])
+    return (int(a[0]), a[1:]) if a[:1].isdigit() else (99, a)   # anything that is not an aquarium (REPL) sorts last
 
 
 # ----------------------------------------------------------------------------
@@ -379,7 +386,7 @@ MANUAL_COLS = ["id", "sample_date", "sample_time", "aquarium_id", "parameter", "
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def load_manual(start_d, end_d, parameter=None):
+def load_manual(start_d, end_d, parameter=None, include_repl=False):
     q = [("select", "id,sample_date,sample_time,aquarium_id,parameter,value,notes"),
          ("sample_date", f"gte.{start_d}"), ("sample_date", f"lte.{end_d}"),
          ("order", "sample_date.asc,aquarium_id.asc,parameter.asc")]
@@ -389,6 +396,10 @@ def load_manual(start_d, end_d, parameter=None):
     if df.empty:
         return pd.DataFrame(columns=MANUAL_COLS)
     df["aquarium_id"] = df["aquarium_id"].astype(str).str.strip().str.upper()
+    if not include_repl:  # replenishment water is recorded with the manual data but never goes on a plot
+        df = df[df["aquarium_id"] != REPL_ID]
+        if df.empty:
+            return pd.DataFrame(columns=MANUAL_COLS)
     df["value"] = pd.to_numeric(df["value"], errors="coerce")
     df["sample_date"] = pd.to_datetime(df["sample_date"])
     # when it was measured (noon if no time was written down)
@@ -979,6 +990,8 @@ def entry_tab():
     devs = m1.multiselect("Devices", DEVICES, key="entry_devices")
     poss = m2.multiselect("Positions", POSITIONS, key="entry_positions")
     extra = m3.multiselect("Extra individual aquaria", ALL_IDS, key="entry_extra")
+    repl = st.checkbox("Also enter replenishment water (probe readings of the water added to the aquaria; "
+                       "saved with this date, never plotted)", key="entry_repl")
 
     try:
         existing = load_sheet(str(sample_date))
@@ -986,7 +999,7 @@ def entry_tab():
         st.error(f"Could not load existing data: {e}")
         return
 
-    chosen = {f"{d}{p}" for d in devs for p in poss} | set(extra)
+    chosen = {f"{d}{p}" for d in devs for p in poss} | set(extra) | ({REPL_ID} if repl else set())
     existing_ids = set(existing["aquarium_id"])
     ids = sorted(chosen | existing_ids, key=id_sort_key)
     # Hidden columns still appear for dates that already hold values for them, so re-saving never deletes data
@@ -1016,7 +1029,8 @@ def entry_tab():
         st.caption(f"{len(existing_ids)} aquaria already saved for {sample_date}. They are shown below; "
                    "saving replaces everything for this date with what is in the table.")
     sig = hashlib.md5(("|".join(ids) + str(sample_date) + "|".join(cols)).encode()).hexdigest()[:10]
-    cfg = {"aquarium_id": st.column_config.SelectboxColumn("Aquarium", options=ALL_IDS, required=True, width="small")}
+    cfg = {"aquarium_id": st.column_config.SelectboxColumn("Aquarium", options=ALL_IDS + [REPL_ID], required=True,
+                                                           width="small", help="REPL = replenishment water")}
     cfg["Time"] = st.column_config.TextColumn(
         "Time", max_chars=8, width="small",
         help="e.g. 13:45 or 1:45 PM. Times typed without AM/PM are read as 24-hour.")
@@ -1087,13 +1101,23 @@ def manual_tab():
             return
         d_lo, d_hi = str(start_d), str(end_d)
     try:
-        df = with_meta(load_manual(d_lo, d_hi))
+        df = with_meta(load_manual(d_lo, d_hi, include_repl=True))
     except Exception as e:
         st.error(f"Could not load data: {e}")
         return
     if df.empty:
         st.info("No manual measurements in this date range (set the dates in the sidebar).")
         return
+    if (df["aquarium_id"] == REPL_ID).any():
+        which = st.radio("Show", ["Everything", "Aquaria only", "Replenishment water only"], horizontal=True,
+                         key="manual_which")
+        if which == "Aquaria only":
+            df = df[df["aquarium_id"] != REPL_ID]
+        elif which == "Replenishment water only":
+            df = df[df["aquarium_id"] == REPL_ID]
+        if df.empty:
+            st.info("Nothing to show for that choice in this date range.")
+            return
     found = sorted(df["parameter"].unique())
     params = st.multiselect("Parameters", found, default=[p for p in found if p not in RETIRED_PARAMS])
     retired_here = [p for p in found if p in RETIRED_PARAMS]
