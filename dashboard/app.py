@@ -3,26 +3,12 @@ Aquarium monitoring dashboard (Streamlit + Supabase)
 
 Pages (sidebar): Dashboard | Enter data | Manual data | Samples | Observations | Photos | Sensor exclusions
 
-HOW THE PIECES LINK TOGETHER
-    GitHub     holds this file (dashboard/app.py), the CSV files listed below and requirements.txt.
-    Streamlit  (Community Cloud) pulls those files from GitHub, installs requirements.txt, runs this
-               script, and serves it as a website. Every push to GitHub redeploys the app.
-               Passwords and keys are NOT in the code: they live in the app's Settings > Secrets.
-    Supabase   is the database. This app talks to it over HTTPS (its REST API) using the secret key.
-               Tables: continuous (sensor data), measurements (manual data), exclusions (bad-sensor windows),
-               samples (physical sample log), data_corrections (optional notices), observations (Observations page).
-               Functions: get_continuous_binned, save_measurements, update_samples (and save_observations).
-               They are created by the SQL files you run in Supabase's SQL Editor.
-    Uploader   (upload_continuous.py, a separate script run by GitHub Actions) copies the logger CSV into
-               Supabase's "continuous" table. This app only READS that table; it never talks to the uploader.
-
 Needs, next to this file (in the repo's dashboard/ folder):
     metadata.csv           columns: Aquaria ID, Device Treatment, Contents, Replicate (Replicate is used by the Samples page);
                            optional: Total ID, Experiment (without an Experiment column it is worked out from the device number)
     sample_analytes.csv    analytes that can be collected, per experiment (Samples page)
     sample_presets.csv     the "what was sampled" choices (Samples page)
     storage_locations.csv  the storage location dropdown (Samples page)
-    sample_splits.csv      aquaria sampled into several containers (Samples page)
     photo_log.csv          written by photo_tools.py: original -> renamed photo names (Photos page)
 Secrets: SUPABASE_URL, SUPABASE_SERVICE_KEY, APP_PASSWORD (viewers), EDITOR_PASSWORD (data entry),
          DISPLAY_TZ, and optionally HIDE_FROM_ENTRY / MANUAL_PARAMS
@@ -44,16 +30,12 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 
-# Streamlit re-runs this whole file from top to bottom every time someone clicks something.
-# set_page_config must be the first Streamlit call.
 st.set_page_config(page_title="Aquarium monitoring", layout="wide")
 
 
 # ----------------------------------------------------------------------------
 # Configuration
 # ----------------------------------------------------------------------------
-# Read a value from the app's Secrets (Streamlit Cloud: app Settings > Secrets;
-# running locally: .streamlit/secrets.toml). Returns `default` if it isn't set.
 def secret(name, default=None):
     try:
         return st.secrets[name]
@@ -61,17 +43,13 @@ def secret(name, default=None):
         return default
 
 
-# --- Supabase connection: both values come from Supabase > Project Settings > API. ---
-# The service key bypasses database security, so it must only ever live in Secrets, never in GitHub.
 SUPABASE_URL = str(secret("SUPABASE_URL", "")).strip().rstrip("/")
 SERVICE_KEY = str(secret("SUPABASE_SERVICE_KEY", "")).strip()
-# --- Login: two optional passwords. If neither is set, anyone with the link gets editor access. ---
 APP_PASSWORD = secret("APP_PASSWORD")        # viewers: Dashboard + Manual data (read-only)
 EDITOR_PASSWORD = secret("EDITOR_PASSWORD")  # editors: everything, including data entry
 DISPLAY_TZ = str(secret("DISPLAY_TZ", "America/New_York"))
 
 # These must match the "parameter" values stored in the Supabase measurements table exactly.
-# --- Manual-measurement settings (the Enter data / Manual data pages) ---
 DEFAULT_PARAMS = ["CO2 (ppm)", "DO (mg/L)", "SpC (pocket pro, uS/cm)",
                   "Salinity (ppt)", "TDS (ppm)", "Temperature (C)", "pH", "Turbidity (NTU)"]
 # No longer measured: not offered for data entry or in the plot dropdowns. Old values stay in the database
@@ -106,7 +84,6 @@ ENTRY_LABELS = {
 
 # Observation sheets. The dropdown choices below are plain text in the database, so you can change them
 # at any time (no database change needed); values already saved that are no longer listed stay visible.
-# --- Observations page settings (only used by that page; see PAGES below to hide it) ---
 OBS_OPTIONS = {
     "water_clarity": ["Clear", "Slightly cloudy", "Cloudy", "Opaque"],
     "biofilm_thickness": ["Thin", "Moderate", "Thick"],
@@ -132,11 +109,10 @@ OBS_LABELS = {
     "other_obs": "Other (insects, plastics...)", "notes": "Notes",
 }
 
-# --- Hardware layout: 8 devices, each with aquaria A-J (IDs like 3C). Temperature sensors exist on
-# every device; CO2 sensors only on devices 2, 4, 5 and 7. Column names match the Supabase `continuous` table. ---
 DEVICES = list(range(1, 9))
 POSITIONS = list("ABCDEFGHIJ")
 ALL_IDS = [f"{d}{p}" for d in DEVICES for p in POSITIONS]
+REPL_ID = "REPL"  # replenishment water: probe readings of the water added to the aquaria (external to the experiment)
 CO2_DEVICES = [2, 4, 5, 7]
 TEMP_COLS = [f"temp_{d}c" for d in DEVICES]
 CO2_COLS = [f"co2_{d}c" for d in CO2_DEVICES]
@@ -145,7 +121,6 @@ SENSORS = {f"temp_{d}c": f"Temperature - device {d} (aquarium {d}C)" for d in DE
 SENSORS.update({f"co2_{d}c": f"CO2 - device {d} (aquarium {d}C)" for d in CO2_DEVICES})
 
 # Which devices belong to which experiment (treatments and contents come from metadata.csv)
-# --- Plot styling: which devices form each experiment, plus colours and marker shapes. ---
 EXPERIMENTS = {"Macroplastics": [5, 6, 7, 8], "Microplastics": [1, 2, 3, 4]}
 
 # Colour = treatment (names must match the "Device Treatment" column of metadata.csv)
@@ -164,22 +139,16 @@ MATERIAL_SHAPES = {
     "Water": "circle-open", "Monitoring": "star",
 }
 
-# Time-bucket sizes in seconds. Long date ranges are averaged (median) into buckets so plots stay fast.
 NICE_BUCKETS = [60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400]
 RESOLUTIONS = {
     "Auto": None, "Raw (1 min)": 60, "5 min": 300, "15 min": 900,
     "1 hour": 3600, "6 hours": 21600, "1 day": 86400,
 }
 
-# Stop early with a clear message if the Secrets haven't been filled in yet.
 if not SUPABASE_URL or not SERVICE_KEY:
     st.error("Missing SUPABASE_URL / SUPABASE_SERVICE_KEY in the app's Secrets.")
     st.stop()
 
-# --- Login screen ---
-# Compares passwords in constant time. The result is stored in st.session_state['role'] ('viewer' or
-# 'editor'), which lasts for the browser session. Editors see extra pages (Enter data, Sensor exclusions) and
-# can edit on the Samples page; viewers see it read-only.
 def _matches(entered, expected):
     return bool(expected) and hmac.compare_digest(entered.encode(), str(expected).encode())
 
@@ -208,8 +177,6 @@ IS_EDITOR = st.session_state["role"] == "editor"
 # ----------------------------------------------------------------------------
 # Aquarium metadata (treatment + contents), read from metadata.csv
 # ----------------------------------------------------------------------------
-# --- metadata.csv: maps each aquarium ID to its treatment, contents and replicate. This file lives in the
-# GitHub repo next to app.py (not in Supabase), so edit it on GitHub and the app redeploys with the new labels. ---
 APP_DIR = Path(__file__).resolve().parent
 META_FILE = next(
     (p for p in (APP_DIR / "metadata.csv", APP_DIR.parent / "metadata.csv", Path("metadata.csv")) if p.exists()),
@@ -217,7 +184,6 @@ META_FILE = next(
 )
 
 
-# Reads metadata.csv into a dict {aquarium ID: treatment, contents, replicate, ...}.
 @st.cache_data(show_spinner=False)
 def read_metadata(path, mtime):  # mtime is only here so the cache refreshes when the file changes
     df = pd.read_csv(path, encoding="utf-8-sig", dtype=str)
@@ -250,19 +216,25 @@ else:
 
 
 def treat_of(aq):
+    if aq == REPL_ID:
+        return "Replenishment water"
     return META.get(aq, {}).get("treatment", "Unknown")
 
 
 def mat_of(aq):
+    if aq == REPL_ID:
+        return "—"
     return META.get(aq, {}).get("material", "Unknown")
 
 
 def rep_of(aq):
-    return META.get(aq, {}).get("replicate", "")
+    return "" if aq == REPL_ID else META.get(aq, {}).get("replicate", "")
 
 
 def exp_of(aq):
     """Experiment: the metadata.csv 'Experiment' column if it has one, otherwise worked out from the device number."""
+    if aq == REPL_ID:
+        return "External"
     e = META.get(aq, {}).get("experiment", "")
     if e and e != "Unknown":
         return e
@@ -292,9 +264,6 @@ def aq_full_label(aq):
 # ----------------------------------------------------------------------------
 # Database helpers (Supabase REST API)
 # ----------------------------------------------------------------------------
-# --- Database helpers ---
-# Every database call below is a plain HTTPS request to Supabase's REST API (the URL ends in /rest/v1/),
-# authenticated with the secret key. No Supabase library is needed, just `requests`.
 def _headers(extra=None):
     h = {"apikey": SERVICE_KEY}
     if SERVICE_KEY.count(".") == 2:  # legacy JWT-style key
@@ -310,9 +279,6 @@ def _check(r):
     return r
 
 
-# Call a Postgres FUNCTION stored in Supabase (/rest/v1/rpc/<name>): get_continuous_binned (plot data),
-# save_measurements (datasheets), update_samples (Sample list edits). They are created by the SQL files you run
-# in Supabase's SQL Editor; if one is missing you'll see a 'Database error 404' in the app.
 def rpc(fn, payload):
     r = requests.post(
         f"{SUPABASE_URL}/rest/v1/rpc/{fn}",
@@ -321,7 +287,6 @@ def rpc(fn, payload):
     return _check(r).json()
 
 
-# Supabase returns at most 1000 rows per request, so this loops through pages until it has them all.
 def select_all(table, params, page=1000):
     """GET every matching row, paging past the API's 1000-row limit."""
     base = list(params.items()) if isinstance(params, dict) else list(params)
@@ -338,7 +303,6 @@ def select_all(table, params, page=1000):
         offset += page
 
 
-# Add one row to a table (used for sensor exclusions).
 def insert_row(table, row):
     r = requests.post(
         f"{SUPABASE_URL}/rest/v1/{table}",
@@ -348,7 +312,6 @@ def insert_row(table, row):
     _check(r)
 
 
-# Delete rows matching a filter, e.g. {'id': 'eq.5'} (used for single values, samples and exclusions).
 def delete_rows(table, params):
     r = requests.delete(f"{SUPABASE_URL}/rest/v1/{table}", headers=_headers(), params=params, timeout=60)
     _check(r)
@@ -357,8 +320,6 @@ def delete_rows(table, params):
 # ----------------------------------------------------------------------------
 # Time helpers
 # ----------------------------------------------------------------------------
-# --- Time helpers ---
-# The database stores UTC. The app shows DISPLAY_TZ time and converts at the edges (loaders and form inputs).
 def now_local_date():
     return pd.Timestamp.now(tz=DISPLAY_TZ).date()
 
@@ -390,19 +351,12 @@ def bucket_label(sec):
 
 
 def id_sort_key(a):
-    return (int(a[0]), a[1:])
+    return (int(a[0]), a[1:]) if a[:1].isdigit() else (99, a)   # anything that is not an aquarium (REPL) sorts last
 
 
 # ----------------------------------------------------------------------------
 # Data loaders (cached)
 # ----------------------------------------------------------------------------
-# --- Data loaders ---
-# @st.cache_data remembers results for ttl seconds so repeat views don't hit the database. The sidebar
-# 'Refresh data' button clears all caches. The loaders below fill the dashboard, from Supabase tables.
-#
-# Sensor data from the `continuous` table, via the get_continuous_binned function in Supabase. That function does the
-# cleaning: it drops values outside the limits, blanks readings inside `exclusions` windows, and returns one
-# median per time bucket.
 @st.cache_data(ttl=300, show_spinner=False)
 def load_continuous(start_iso, end_iso, bucket, tmin, tmax, cmin, cmax):
     rows = rpc("get_continuous_binned", {
@@ -418,7 +372,6 @@ def load_continuous(start_iso, end_iso, bucket, tmin, tmax, cmin, cmax):
     return df.sort_values("ts").reset_index(drop=True)
 
 
-# Newest timestamp in `continuous`; used for the 'Latest reading ... ago' warning (shows if the uploader stalled).
 @st.cache_data(ttl=60, show_spinner=False)
 def latest_reading():
     r = requests.get(
@@ -429,12 +382,11 @@ def latest_reading():
     return pd.Timestamp(rows[0]["ts"]) if rows else None
 
 
-# Manual spot-check data from the `measurements` table, entered on the Enter data page.
 MANUAL_COLS = ["id", "sample_date", "sample_time", "aquarium_id", "parameter", "value", "notes", "when"]
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def load_manual(start_d, end_d, parameter=None):
+def load_manual(start_d, end_d, parameter=None, include_repl=False):
     q = [("select", "id,sample_date,sample_time,aquarium_id,parameter,value,notes"),
          ("sample_date", f"gte.{start_d}"), ("sample_date", f"lte.{end_d}"),
          ("order", "sample_date.asc,aquarium_id.asc,parameter.asc")]
@@ -444,6 +396,10 @@ def load_manual(start_d, end_d, parameter=None):
     if df.empty:
         return pd.DataFrame(columns=MANUAL_COLS)
     df["aquarium_id"] = df["aquarium_id"].astype(str).str.strip().str.upper()
+    if not include_repl:  # replenishment water is recorded with the manual data but never goes on a plot
+        df = df[df["aquarium_id"] != REPL_ID]
+        if df.empty:
+            return pd.DataFrame(columns=MANUAL_COLS)
     df["value"] = pd.to_numeric(df["value"], errors="coerce")
     df["sample_date"] = pd.to_datetime(df["sample_date"])
     # when it was measured (noon if no time was written down)
@@ -461,7 +417,6 @@ def with_meta(df):
     return df
 
 
-# One date's saved datasheet, used to pre-fill the Enter data table.
 @st.cache_data(ttl=600, show_spinner=False)
 def load_sheet(sample_date_str):
     q = [("select", "aquarium_id,parameter,value,sample_time,notes"), ("sample_date", f"eq.{sample_date_str}")]
@@ -473,7 +428,6 @@ def load_sheet(sample_date_str):
     return df
 
 
-# Call after saving or deleting manual data so the pages show the new values.
 def clear_manual_caches():
     load_manual.clear()
     load_sheet.clear()
@@ -482,7 +436,6 @@ def clear_manual_caches():
 # ----------------------------------------------------------------------------
 # Plot helpers
 # ----------------------------------------------------------------------------
-# --- Plot helpers (Plotly) ---
 def with_gaps(s, thresh):
     """Drop NAs and insert a NaN wherever two readings are > thresh apart, so lines break."""
     s = s.dropna()
@@ -527,8 +480,6 @@ def palette_for(devices):
     return {}
 
 
-# Builds one chart: sensor lines (colour = treatment) plus optional manual-measurement points
-# (shape = contents) with error bars. Called once per experiment per plot.
 def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param, manual_df, avg_mode,
                  manual_only=False, connect=False):
     fig = go.Figure()
@@ -603,7 +554,6 @@ def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param
 # ----------------------------------------------------------------------------
 # Sidebar / navigation
 # ----------------------------------------------------------------------------
-# --- Sidebar and navigation: date pickers, quick ranges, page chooser. These widgets feed every page. ---
 def set_range(days):
     end = now_local_date()
     st.session_state["start_date"] = end - timedelta(days=days)
@@ -623,8 +573,6 @@ if HAS_LOGIN:
     if st.sidebar.button("Log out", use_container_width=True):
         st.session_state.clear()
         st.rerun()
-# Which pages appear in the sidebar. Enter data and Sensor exclusions are editor-only. To hide the Observations and
-# Photos pages (they need extra setup), delete "Observations", "Photos" from this list.
 PAGES = ["Dashboard"] + (["Enter data"] if IS_EDITOR else []) + ["Manual data", "Samples", "Observations", "Photos"] + (["Sensor exclusions"] if IS_EDITOR else [])
 page = st.sidebar.radio("Go to", PAGES, key="page")
 st.sidebar.markdown("---")
@@ -637,8 +585,6 @@ qc[0].button("7 d", on_click=set_range, args=(6,), use_container_width=True)
 qc[1].button("30 d", on_click=set_range, args=(29,), use_container_width=True)
 qc[2].button("90 d", on_click=set_range, args=(89,), use_container_width=True)
 
-# Defaults for the cleaning limits; the Dashboard page lets you change them. The limits are sent to Supabase
-# with each request (see load_continuous), so the cleaning happens in the database.
 res_name, tmin, tmax, cmin, cmax = "Auto", 2.0, 40.0, 0.0, 5000.0
 if page == "Dashboard":
     res_name = st.sidebar.selectbox("Time resolution", list(RESOLUTIONS), help=(
@@ -650,7 +596,6 @@ if page == "Dashboard":
         tmax = st.number_input("Temperature max (C)", value=40.0)
         cmin = st.number_input("CO2 min (ppm)", value=0.0)
         cmax = st.number_input("CO2 max (ppm)", value=5000.0)
-# Clear every cache and re-run, to pull fresh data from Supabase.
 if st.sidebar.button("Refresh data", use_container_width=True):
     st.cache_data.clear()
     st.rerun()
@@ -659,9 +604,6 @@ if st.sidebar.button("Refresh data", use_container_width=True):
 # ----------------------------------------------------------------------------
 # Page: Dashboard
 # ----------------------------------------------------------------------------
-# --- Page: Dashboard ---
-# Sensor section: check the database is reachable, turn the chosen dates into a UTC range, load binned data,
-# then draw temperature and CO2 plots for each experiment.
 def continuous_section():
     if META_PROBLEM:
         st.warning(f"Treatment / contents labels may be wrong: {META_PROBLEM}")
@@ -686,7 +628,6 @@ def continuous_section():
         bucket = auto_bucket(span, 20000)
         st.info(f"That range is very long for {res_name}; using {bucket_label(bucket)} medians instead.")
     try:
-        # This is the call that fetches sensor data from Supabase.
         df = load_continuous(s_utc.isoformat(), e_utc.isoformat(), bucket, tmin, tmax, cmin, cmax)
     except Exception as e:
         st.error(f"Could not load continuous data: {e}")
@@ -737,7 +678,6 @@ def continuous_section():
                 st.caption("Manual values share the main axis (same quantity as the sensor) so you can compare them directly.")
 
 
-# Manual-measurement section of the Dashboard page.
 def spot_check_section():
     """Manual measurements on their own plots (no sensor data), using the sidebar date range."""
     st.markdown("---")
@@ -800,15 +740,11 @@ def spot_check_section():
 # ----------------------------------------------------------------------------
 # Download: continuous data with sensor exclusions removed
 # ----------------------------------------------------------------------------
-# --- Download: continuous data with sensor exclusions removed (an expander on the Dashboard page) ---
-# Unlike the plots, this downloads the RAW readings (paged from the `continuous` table) and applies the exclusions
-# and cleaning limits here in Python, so the CSV matches what the plots show. The database is never changed.
 CLEAN_RES = {"Raw (every reading, 1 min)": None, "5 min": "5min", "15 min": "15min", "1 hour": "1h",
              "6 hours": "6h", "1 day": "1D"}
 MAX_EXPORT_ROWS = 400_000
 
 
-# Reads raw rows straight from the `continuous` table, 1000 at a time, with a size cap so one download can't overload the app.
 def fetch_continuous_raw(start_iso, end_iso, on_progress=None):
     """Every raw reading in [start, end), paging past the API's 1000-row limit."""
     url = f"{SUPABASE_URL}/rest/v1/continuous"
@@ -843,8 +779,6 @@ def fmt_local(ts):
     return pd.Timestamp(ts).tz_convert(DISPLAY_TZ).strftime("%b %d %Y %H:%M")
 
 
-# Optional `data_corrections` table: notes about stored values that were recalculated in the database.
-# If the table doesn't exist this quietly returns [] and the app works as normal.
 @st.cache_data(ttl=300, show_spinner=False)
 def load_corrections():
     """Corrections applied to the stored continuous data (table data_corrections); [] if there are none."""
@@ -874,7 +808,6 @@ def corrections_notice():
             st.write(c["description"])
 
 
-# Applies exclusions (and optionally cleaning limits and median resampling) to the raw readings for the download.
 def make_clean_continuous(df, exclusions, limits, rule, corrections=()):
     """Blank (NA) every reading that falls inside a sensor exclusion window; optionally also readings outside the
     cleaning limits; optionally take medians per time window. Returns (table, readings removed per sensor,
@@ -959,7 +892,6 @@ def build_export_notes(start, end, res_label, limits, excl, removed, corrections
     return "\n".join(L) + "\n"
 
 
-# The download widget: choose a resolution, click 'Prepare file', then download the CSV and a notes file.
 def continuous_export_section():
     with st.expander("Download continuous data with sensor exclusions removed"):
         st.caption("Uses the sidebar dates. Readings inside a sensor's exclusion window (see Sensor exclusions) are left "
@@ -1024,7 +956,6 @@ def continuous_export_section():
             st.caption("The dates or settings changed - click 'Prepare file' again.")
 
 
-# The Dashboard page = sensor plots + correction notices + download + manual-measurement plots.
 def dashboard_tab():
     continuous_section()
     corrections_notice()
@@ -1035,9 +966,6 @@ def dashboard_tab():
 # ----------------------------------------------------------------------------
 # Page: Enter data
 # ----------------------------------------------------------------------------
-# --- Page: Enter data (editors only) ---
-# Flow: pick a date and aquaria > the table is pre-filled from Supabase > edit > Save sheet. Saving REPLACES
-# everything stored for that date (that is why existing rows are always shown in the table).
 def entry_tab():
     if not IS_EDITOR:
         st.error("Editor access is required.")
@@ -1062,6 +990,8 @@ def entry_tab():
     devs = m1.multiselect("Devices", DEVICES, key="entry_devices")
     poss = m2.multiselect("Positions", POSITIONS, key="entry_positions")
     extra = m3.multiselect("Extra individual aquaria", ALL_IDS, key="entry_extra")
+    repl = st.checkbox("Also enter replenishment water (probe readings of the water added to the aquaria; "
+                       "saved with this date, never plotted)", key="entry_repl")
 
     try:
         existing = load_sheet(str(sample_date))
@@ -1069,7 +999,7 @@ def entry_tab():
         st.error(f"Could not load existing data: {e}")
         return
 
-    chosen = {f"{d}{p}" for d in devs for p in poss} | set(extra)
+    chosen = {f"{d}{p}" for d in devs for p in poss} | set(extra) | ({REPL_ID} if repl else set())
     existing_ids = set(existing["aquarium_id"])
     ids = sorted(chosen | existing_ids, key=id_sort_key)
     # Hidden columns still appear for dates that already hold values for them, so re-saving never deletes data
@@ -1099,7 +1029,8 @@ def entry_tab():
         st.caption(f"{len(existing_ids)} aquaria already saved for {sample_date}. They are shown below; "
                    "saving replaces everything for this date with what is in the table.")
     sig = hashlib.md5(("|".join(ids) + str(sample_date) + "|".join(cols)).encode()).hexdigest()[:10]
-    cfg = {"aquarium_id": st.column_config.SelectboxColumn("Aquarium", options=ALL_IDS, required=True, width="small")}
+    cfg = {"aquarium_id": st.column_config.SelectboxColumn("Aquarium", options=ALL_IDS + [REPL_ID], required=True,
+                                                           width="small", help="REPL = replenishment water")}
     cfg["Time"] = st.column_config.TextColumn(
         "Time", max_chars=8, width="small",
         help="e.g. 13:45 or 1:45 PM. Times typed without AM/PM are read as 24-hour.")
@@ -1147,7 +1078,6 @@ def entry_tab():
             st.warning("There are no values to save.")
         else:
             try:
-                # Send the sheet to Supabase. The save_measurements function replaces that date's rows in one step.
                 n = rpc("save_measurements", {"p_date": str(sample_date), "p_rows": rows})
                 clear_manual_caches()
                 st.session_state["save_n"] = st.session_state.get("save_n", 0) + 1
@@ -1160,7 +1090,6 @@ def entry_tab():
 # ----------------------------------------------------------------------------
 # Page: Manual data
 # ----------------------------------------------------------------------------
-# --- Page: Manual data --- read-only table of every manual measurement, with CSV download.
 def manual_tab():
     st.title("Manual measurements")
     all_dates = st.checkbox("Show all dates (ignore the sidebar dates)", value=True)
@@ -1172,13 +1101,23 @@ def manual_tab():
             return
         d_lo, d_hi = str(start_d), str(end_d)
     try:
-        df = with_meta(load_manual(d_lo, d_hi))
+        df = with_meta(load_manual(d_lo, d_hi, include_repl=True))
     except Exception as e:
         st.error(f"Could not load data: {e}")
         return
     if df.empty:
         st.info("No manual measurements in this date range (set the dates in the sidebar).")
         return
+    if (df["aquarium_id"] == REPL_ID).any():
+        which = st.radio("Show", ["Everything", "Aquaria only", "Replenishment water only"], horizontal=True,
+                         key="manual_which")
+        if which == "Aquaria only":
+            df = df[df["aquarium_id"] != REPL_ID]
+        elif which == "Replenishment water only":
+            df = df[df["aquarium_id"] == REPL_ID]
+        if df.empty:
+            st.info("Nothing to show for that choice in this date range.")
+            return
     found = sorted(df["parameter"].unique())
     params = st.multiselect("Parameters", found, default=[p for p in found if p not in RETIRED_PARAMS])
     retired_here = [p for p in found if p in RETIRED_PARAMS]
@@ -1207,10 +1146,6 @@ def manual_tab():
 # ----------------------------------------------------------------------------
 # Page: Samples (physical sample tracking)
 # ----------------------------------------------------------------------------
-# SETTINGS TO EDIT for your own experiments: T0_DATES, EXP_CODES, TREATMENT_CODES, EXTERNAL_SOURCES.
-# How the Samples page works: reference CSVs in GitHub (analytes, presets, storage, splits) + metadata.csv define
-# what CAN be sampled. 'Log a collection' builds one row per aquarium x analyte and saves them to the Supabase
-# `samples` table. 'Sample list' shows them and lets editors fill in storage and processing details later.
 # Day 0 of each experiment. Timepoints come from the collection date: T+028d = 28 days after T0, T-014d = 14 days
 # before. If an experiment's T0 moves, change its date here BEFORE logging samples for it (IDs include the timepoint).
 T0_DATES = {"Macroplastics": date(2026, 10, 6), "Microplastics": date(2026, 10, 30)}  # micro T0 is still planned
@@ -1227,7 +1162,6 @@ SAMPLE_COLS = ["id", "sample_id", "collection_date", "timepoint", "experiment", 
 EDIT_COLS = ["storage_location", "storage_detail", "date_processed", "processed_by", "notes"]
 
 
-# Finds a reference CSV next to app.py (or one folder up) in the GitHub repo.
 def find_ref(name):
     return next((p for p in (APP_DIR / name, APP_DIR.parent / name, Path(name)) if p.exists()), None)
 
@@ -1239,7 +1173,6 @@ def read_ref(path, mtime):  # mtime only makes the cache refresh when the file c
     return df.apply(lambda s: s.str.strip())
 
 
-# Loads the four Samples reference CSVs. A missing file raises an error that the Samples page shows on screen.
 def load_sample_refs():
     out = {}
     for key, fname in (("analytes", "sample_analytes.csv"), ("presets", "sample_presets.csv"),
@@ -1251,7 +1184,6 @@ def load_sample_refs():
     return out
 
 
-# Every logged sample, newest collection date first, from the Supabase `samples` table.
 @st.cache_data(ttl=120, show_spinner=False)
 def load_samples():
     rows = select_all("samples", [("select", "*"), ("order", "collection_date.desc,id.asc")])
@@ -1266,8 +1198,6 @@ def load_samples():
     return df
 
 
-# Writes new samples to Supabase. on_conflict=sample_id plus 'ignore-duplicates' relies on the UNIQUE sample_id in
-# the samples table, so logging the same collection twice never creates duplicates.
 def insert_samples(rows, chunk=500):
     """Insert new samples; ones whose sample_id already exists are skipped. Returns how many were added."""
     added = 0
@@ -1314,7 +1244,6 @@ def storage_warning(requirement, location):
     return None if ok else f"requires '{requirement}' but is set to '{location}'"
 
 
-# A 'unit' is one thing sampled: an aquarium (from metadata.csv) or an external source such as input water.
 def build_units(mode, chosen, source, n_rep):
     """The things sampled: aquaria (from metadata.csv) or external sources (replicate numbers)."""
     units = []
@@ -1356,9 +1285,6 @@ def split_rules(df):
             for _, r in df.iterrows()}
 
 
-# Turns the choices into rows for the `samples` table: one per unit x analyte (more if split into parts).
-# The sample ID is built from: collection date, timepoint (days from T0), experiment, treatment, contents,
-# replicate, sample type letter and analyte code.
 def build_sample_rows(exp, collected, units, analytes, notes, storage, splits=None):
     splits = splits or {}
     tp = timepoint_label(collected, T0_DATES[exp])
@@ -1386,7 +1312,6 @@ def set_analytes(labels):
     st.session_state["smp_analytes"] = labels
 
 
-# The 'Log a collection' tab: choose what was sampled and the date > choose analytes > preview > Create.
 def log_collection(refs):
     presets, analytes_all = refs["presets"], refs["analytes"]
     storage = refs["storage"]["Location"].tolist()
@@ -1489,7 +1414,6 @@ def log_collection(refs):
 
     if st.button(f"Create {n_new} samples", type="primary", disabled=n_new == 0):
         try:
-            # Save the new samples to Supabase (ones already logged for that date are skipped).
             added = insert_samples(build_sample_rows(exp, collected, units, sel, notes, store_map, splits))
             load_samples.clear()
             st.session_state["flash_smp"] = f"Created {added} samples for {collected}."
@@ -1508,7 +1432,6 @@ def _norm(v):
     return v
 
 
-# The 'Sample list' tab: filter, download as CSV, and (editors) edit storage / processing details or delete mistakes.
 def sample_list(refs):
     try:
         df = load_samples()
@@ -1603,7 +1526,6 @@ def sample_list(refs):
             if w:
                 warns.add(f"{ed_df.at[i, 'analyte']} {w}")
         try:
-            # Send only the edited rows to Supabase; the update_samples function changes just the five editable columns.
             n = rpc("update_samples", {"p_rows": payload})
             load_samples.clear()
             st.session_state["sl_n"] = st.session_state.get("sl_n", 0) + 1
@@ -1619,7 +1541,6 @@ def sample_list(refs):
         sure = st.checkbox("Yes, permanently delete the ticked samples", key="sl_sure")
         if st.button("Delete ticked samples", disabled=not sure):
             try:
-                # Permanently removes the ticked samples from the Supabase `samples` table.
                 delete_rows("samples", {"id": f"in.({','.join(map(str, to_delete))})"})
                 load_samples.clear()
                 st.session_state["sl_n"] = st.session_state.get("sl_n", 0) + 1
@@ -1629,7 +1550,6 @@ def sample_list(refs):
                 st.error(str(e))
 
 
-# Page layout: editors get two tabs (Log a collection, Sample list); viewers get the list only.
 def samples_tab():
     st.title("Physical samples")
     if st.session_state.get("flash_smp"):
@@ -1654,9 +1574,6 @@ def samples_tab():
 # ----------------------------------------------------------------------------
 # Page: Sensor exclusions
 # ----------------------------------------------------------------------------
-# --- Page: Sensor exclusions (editors only) ---
-# Each row in the Supabase `exclusions` table marks a sensor as bad for a time window. The database function
-# blanks those readings in the plots; the raw data in `continuous` is never changed.
 def exclusions_tab():
     if not IS_EDITOR:
         st.error("Editor access is required.")
@@ -1685,7 +1602,6 @@ def exclusions_tab():
             st.error("The end must be after the start.")
         else:
             try:
-                # Writes a new row to the Supabase `exclusions` table (cache cleared next so plots update).
                 insert_row("exclusions", {
                     "column_name": sensor, "start_ts": start_ts.isoformat(),
                     "end_ts": end_ts.isoformat() if end_ts is not None else None,
@@ -1724,8 +1640,6 @@ def exclusions_tab():
 # ----------------------------------------------------------------------------
 # Page: Observations (paper observation sheets: water, biofilm, worm casings, plants, other)
 # ----------------------------------------------------------------------------
-# NOTE: the Observations page needs its own `observations` table and `save_observations` function in Supabase
-# (supabase_observations.sql). It is not part of the basic setup guide; hide it from PAGES if you don't use it.
 OBS_ALL_COLS = ["id", "obs_date", "tech"] + OBS_COLS
 
 
@@ -1967,7 +1881,6 @@ def obs_entry():
             st.warning("There are no aquaria to save.")
         else:
             try:
-                # Database function from supabase_observations.sql.
                 n = rpc("save_observations", {"p_date": str(obs_date), "p_tech": tech, "p_rows": rows})
                 load_observations.clear()
                 st.session_state["obs_save_n"] = st.session_state.get("obs_save_n", 0) + 1
@@ -2052,8 +1965,6 @@ def observations_tab():
 # ----------------------------------------------------------------------------
 # Page: Photos (renamed photos in a Google Drive folder; log in photo_log.csv)
 # ----------------------------------------------------------------------------
-# NOTE: the Photos page also needs extra setup (photo_log.csv, a Google Drive folder and a service account in
-# Secrets). It is not part of the basic setup guide; hide it from PAGES if you don't use it.
 PHOTO_LOG_FILE = next(
     (p for p in (APP_DIR / "photo_log.csv", APP_DIR.parent / "photo_log.csv", Path("photo_log.csv")) if p.exists()),
     None,
@@ -2239,26 +2150,86 @@ def photos_tab():
             st.markdown("> " + body)
 
     if obs_by:
-        st.caption("Observation notes (📝) appear under the first photo of the aquarium they describe, for the same week."
+        st.caption("Each box holds photos together with the observation notes (📝) from the same Monday-Sunday week; "
+                   "every note starts with the aquarium it is about."
                    + (" Colors: " + " · ".join(f"{marks[i % 3]} {t}" for i, t in enumerate(techs)) if techs else ""))
 
-    top = st.columns([4, 1])
+    top = st.columns([4, 1, 1])
     view = top[0].radio("View", ["One date, all aquaria", "One aquarium over time", "Group over time"], horizontal=True)
-    if top[1].button("Reload photo list", use_container_width=True):
+    newest = top[1].checkbox("Newest first", key="ph_newest")
+    if top[2].button("Reload photo list", use_container_width=True):
         drive_listing.clear()
         st.rerun()
 
-    def show(sub, key):
+    def tag_rank(tags):  # within a day: "pre" first, then the systematic photos, then close-ups
+        return 0 if "pre" in tags else 1 if "sys" in tags else 2
+
+    def panel():
+        try:
+            return st.container(border=True)
+        except TypeError:  # older Streamlit without bordered containers
+            return st.container()
+
+    def week_text(wk):
+        return f"{wk:%b %d} – {wk + pd.Timedelta(days=6):%b %d, %Y}"
+
+    def show(sub, key, group, extra_aq=None):
+        """Photos in sections (one week / one aquarium), each box holding its own notes then its photos in rows."""
         if sub.empty:
             st.info("No photos match these filters.")
             return
-        sub = sub.sort_values(["date", "aquaria_id", "new_name"]).reset_index(drop=True)
-        pages = max(1, -(-len(sub) // PHOTOS_PER_PAGE))
-        pg = st.number_input("Page", 1, pages, 1, key=key) if pages > 1 else 1
-        st.caption(f"{len(sub)} photos")
-        chunk = sub.iloc[(pg - 1) * PHOTOS_PER_PAGE: pg * PHOTOS_PER_PAGE]
+        aq_order = {a: i for i, a in enumerate(sorted(log["aquaria_id"].unique(), key=id_sort_key))}
+        sub = sub.assign(_aq=sub["aquaria_id"].map(aq_order), _tag=sub["tags"].map(tag_rank))
+        asc = not newest
+        if group == "week":
+            keys = ["week"]
+            order, ascending = ["week", "_aq", "date", "_tag", "new_name"], [asc, True, asc, True, True]
+        elif group == "aquarium":
+            keys = ["aquaria_id"]
+            order, ascending = ["_aq", "date", "_tag", "new_name"], [True, asc, True, True]
+        else:  # one section per aquarium per week
+            keys = ["aquaria_id", "week"]
+            order, ascending = ["_aq", "week", "date", "_tag", "new_name"], [True, asc, asc, True, True]
+        sub = sub.sort_values(order, ascending=ascending)
+
+        sections = []
+        for _, g in sub.groupby(keys, sort=False):
+            first = g.iloc[0]
+            if group == "week":
+                title = f"Week of {week_text(first['week'])}"
+            else:
+                title = f"{first['aquaria_id']} · {first['treatment']} · {first['material']} {first['replicate']}"
+                if group == "aquarium_week":
+                    title += f" · week of {week_text(first['week'])}"
+            title += f"  ({len(g)} photo{'s' if len(g) != 1 else ''})"
+            notes = []
+            for aq_, wk_ in g[["aquaria_id", "week"]].drop_duplicates().itertuples(index=False):
+                notes += [(aq_,) + n for n in obs_by.get((aq_, wk_), [])]
+            notes.sort(key=lambda x: (aq_order.get(x[0], 0), x[1].lower(), x[2]))
+            sections.append((title, g, notes, first["week"]))
+        if extra_aq:  # weeks that have notes for this aquarium but no photos still get a box, so no note goes missing
+            have = {sec[3] for sec in sections}
+            for (aq_, wk_), lst in obs_by.items():
+                if aq_ == extra_aq and wk_ not in have:
+                    notes = sorted(((aq_,) + n for n in lst), key=lambda x: (x[1].lower(), x[2]))
+                    sections.append((f"Week of {week_text(wk_)}  (no photos this week)", sub.iloc[0:0], notes, wk_))
+            sections.sort(key=lambda sec: sec[3], reverse=newest)
+
+        pages, cur, n = [], [], 0  # pages hold whole sections, so a section is never split across pages
+        for sec in sections:
+            if cur and n + len(sec[1]) > PHOTOS_PER_PAGE:
+                pages.append(cur)
+                cur, n = [], 0
+            cur.append(sec)
+            n += len(sec[1])
+        pages.append(cur)
+        pg = st.number_input("Page", 1, len(pages), 1, key=key) if len(pages) > 1 else 1
+        st.caption(f"{len(sub)} photos" + (f" · page {pg} of {len(pages)}" if len(pages) > 1 else "")
+                   + (" · newest first" if newest else " · oldest first"))
+        page = pages[pg - 1]
+        names = [n_ for _, g, _, _ in page for n_ in g["new_name"]]
         try:
-            imgs = get_images(chunk["new_name"].tolist())
+            imgs = get_images(names)
         except ImportError as e:
             st.error(f"A package the Photos page needs could not be imported: {e}")
             photo_import_diagnostics()
@@ -2266,7 +2237,7 @@ def photos_tab():
         except Exception as e:
             st.error(f"Could not load photos from Google Drive: {e}")
             return
-        if DRIVE_FOLDER_ID and not any(n in imgs for n in chunk["new_name"]):
+        if DRIVE_FOLDER_ID and names and not any(n_ in imgs for n_ in names):
             files, subfolders = drive_listing(DRIVE_FOLDER_ID)
             if subfolders:
                 st.warning("None of these photos are directly inside the Drive folder set in DRIVE_PHOTO_FOLDER_ID. "
@@ -2277,21 +2248,21 @@ def photos_tab():
                 st.warning(f"None of these photos were found in the Drive folder ({len(files)} files there). "
                            "Check the folder ID and that the renamed photos have finished syncing to Drive.")
             return
-        cols = st.columns(4)
-        noted = set()  # show each aquarium's weekly observation once per page, not under every photo
-        for i, r in chunk.iterrows():
-            with cols[i % 4]:
-                if r["new_name"] in imgs:
-                    st.image(imgs[r["new_name"]], use_container_width=True, caption=(
-                        f"{r['aquaria_id']} · {r['treatment']} · {r['material']} {r['replicate']} · "
-                        f"{r['date']:%Y-%m-%d} · {' + '.join(r['tags'])}"))
-                else:
-                    st.warning(f"Not found: {r['new_name']}")
-                if (r["aquaria_id"], r["week"]) not in noted:
-                    noted.add((r["aquaria_id"], r["week"]))
-                    for tech_, d_, text_ in sorted(obs_by.get((r["aquaria_id"], r["week"]), []),
-                                                   key=lambda x: (x[0].lower(), x[1])):
-                        show_note(r["aquaria_id"], tech_, d_, text_)
+        for title, g, notes, _ in page:
+            with panel():
+                st.markdown(f"**{title}**")
+                for aq_, tech_, d_, text_ in notes:
+                    show_note(aq_, tech_, d_, text_)
+                for i0 in range(0, len(g), 4):  # a fresh row of columns each time, so photos read left-to-right
+                    cols = st.columns(4)
+                    for c, (_, r) in zip(cols, g.iloc[i0:i0 + 4].iterrows()):
+                        with c:
+                            if r["new_name"] in imgs:
+                                st.image(imgs[r["new_name"]], use_container_width=True, caption=(
+                                    f"{r['aquaria_id']} · {r['treatment']} · {r['material']} {r['replicate']} · "
+                                    f"{r['date']:%Y-%m-%d} · {' + '.join(r['tags'])}"))
+                            else:
+                                st.warning(f"Not found: {r['new_name']}")
 
     st.caption("Photo tags: " + " · ".join(f"**{k}** = {v}" for k, v in PHOTO_TAG_HELP.items()) +
                ". A photo can have more than one tag (e.g. film + plastic).")
@@ -2313,14 +2284,14 @@ def photos_tab():
         sub = with_tags(sub, t)
         if tr:
             sub = sub[sub["treatment"].isin(tr)]
-        show(sub, "ph_p1")
+        show(sub, "ph_p1", "aquarium")
     elif view == "One aquarium over time":
         a = st.selectbox("Aquarium (click and type to search by ID, experiment, treatment, contents, replicate...)",
                          sorted(log["aquaria_id"].unique(), key=id_sort_key), format_func=aq_full_label)
         sub = log[log["aquaria_id"] == a]
         st.write(f"**{a}** · {exp_of(a)} · {treat_of(a)} · {mat_of(a)} {rep_of(a)}")
         t = st.multiselect("Photo tags (empty = all)", types, format_func=tag_label, key="ph_t2")
-        show(with_tags(sub, t), "ph_p2")
+        show(with_tags(sub, t), "ph_p2", "week", extra_aq=a)
     else:
         c1, c2, c3, c4 = st.columns(4)
         ex = c1.multiselect("Experiment", sorted(log["experiment"].unique()), key="ph_ex3")
@@ -2336,12 +2307,13 @@ def photos_tab():
             sub = sub[sub["material"].isin(ct)]
         if rp:
             sub = sub[sub["replicate"].isin(rp)]
-        show(sub, "ph_p3")
+        by = st.radio("Group photos by", ["Week (compare tanks at the same time)", "Aquarium (each tank's own timeline)"],
+                      horizontal=True, key="ph_by3")
+        show(sub, "ph_p3", "week" if by.startswith("Week") else "aquarium_week")
 
 
 # ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
-# --- Main: run the page picked in the sidebar ---
 {"Dashboard": dashboard_tab, "Enter data": entry_tab, "Manual data": manual_tab, "Samples": samples_tab,
  "Observations": observations_tab, "Photos": photos_tab, "Sensor exclusions": exclusions_tab}[page]()
