@@ -1,0 +1,15 @@
+# ONE requirements file for the whole repo. Put it in the SAME folder as app.py (dashboard/).
+# Streamlit Community Cloud uses the first requirements file it finds, starting in app.py's folder.
+
+# Exact version (==, not >=). 1.38.0 is the version that loads for you; newer versions fail to load the login box.
+streamlit==1.38.0
+
+# the app
+pandas
+numpy
+plotly
+requests
+google-auth        # only needed for the Photos page (Google Drive)
+
+# upload_continuous.py (and anything else that runs from this repo):
+# add the packages it imports here, one per line, then delete this note.
