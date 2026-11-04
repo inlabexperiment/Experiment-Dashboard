@@ -134,9 +134,9 @@ FALLBACK_COLOR = "#7f7f7f"
 OUTLINE_COLOR = "#8A8A8A"  # marker outline: neutral grey so it shows on both white and dark backgrounds
 # Marker shape = aquarium contents (names must match the "Contents" column)
 MATERIAL_SHAPES = {
-    "PS": "circle", "PET": "diamond", "PE": "square", "Glass": "triangle-up", "Mixed MP": "hexagram",
-    "PP": "diamond", "CA": "triangle-down", "Wood": "square", "Mixed": "hexagram",
+    "PS": "circle", "PP": "diamond", "CA": "triangle-down", "Wood": "square", "Mixed": "hexagram",
     "Water": "circle-open", "Monitoring": "star",
+    "PS Bead": "circle", "PET Fiber": "triangle-down", "PE Fragment": "diamond", "Glass Bead": "square", "Mixed MP": "hexagram",
 }
 
 NICE_BUCKETS = [60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400]
