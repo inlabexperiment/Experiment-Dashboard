@@ -2126,108 +2126,88 @@ def photos_tab():
         except Exception:  # noqa: BLE001 - Drive problems are reported when the photos load
             pass
 
-    # observations from the same Monday-Sunday week as a photo are shown beside it
-    obs_by, techs = {}, []
-    try:
-        obs = load_observations("1900-01-01", "2999-12-31")
-        techs = sorted({t for t in obs["tech"] if t}, key=str.lower)
-        for _, r in obs.iterrows():
-            text = obs_summary(r)
-            if text:
-                wk = r["obs_date"].to_period("W-SUN").start_time
-                obs_by.setdefault((r["aquarium_id"], wk), []).append((r["tech"], r["obs_date"], text))
-    except Exception as e:
-        st.caption(f"Observations could not be loaded ({e}).")
+    top = st.columns([5, 2, 2, 2])
+    view = top[0].radio("View", ["One date, all aquaria", "One aquarium over time", "Group over time"], horizontal=True)
+    show_notes = top[1].checkbox("Show observation notes", value=False, key="ph_notes")
+    newest = top[2].checkbox("Newest first", key="ph_newest")
+    if top[3].button("Reload photo list", use_container_width=True):
+        drive_listing.clear()
+        st.rerun()
 
-    # each person's notes get their own colour; every note starts with the aquarium it is about
+    # Observation notes are only loaded when the box is ticked. Each note is placed under the photo of the same
+    # aquarium taken closest to it in time (within 1 day); notes with no photo that close go in a list at the bottom.
+    all_notes, techs = [], []   # all_notes: (aquarium, tech, date, text)
+    if show_notes:
+        try:
+            obs = load_observations("1900-01-01", "2999-12-31")
+            techs = sorted({t for t in obs["tech"] if t}, key=str.lower)
+            for _, r in obs.iterrows():
+                text = obs_summary(r)
+                if text:
+                    all_notes.append((r["aquarium_id"], r["tech"], r["obs_date"].normalize(), text))
+        except Exception as e:
+            st.caption(f"Observations could not be loaded ({e}).")
+
+    # each person's notes get their own colour
     boxes, marks = [st.info, st.success, st.warning], ["🟦", "🟩", "🟨"]
 
-    def show_note(aq, tech, d, text):
-        body = f"📝 **{aq}**" + (f" · {tech}" if tech else "") + f" · {d:%b %d}: {text}"
+    def show_note(tech, d, text, aq=None):
+        body = "📝 " + (f"**{aq}** · " if aq else "") + (f"{tech} · " if tech else "") + f"{d:%b %d}: {text}"
         if tech:
             boxes[techs.index(tech) % 3](body)
         else:
             st.markdown("> " + body)
 
-    if obs_by:
-        st.caption("Each box holds photos together with the observation notes (📝) from the same Monday-Sunday week; "
-                   "every note starts with the aquarium it is about."
+    if show_notes and all_notes:
+        st.caption("Each observation note (📝) sits under the photo of that aquarium taken closest to it (within 1 day)."
                    + (" Colors: " + " · ".join(f"{marks[i % 3]} {t}" for i, t in enumerate(techs)) if techs else ""))
-
-    top = st.columns([4, 1, 1])
-    view = top[0].radio("View", ["One date, all aquaria", "One aquarium over time", "Group over time"], horizontal=True)
-    newest = top[1].checkbox("Newest first", key="ph_newest")
-    if top[2].button("Reload photo list", use_container_width=True):
-        drive_listing.clear()
-        st.rerun()
+    elif show_notes:
+        st.caption("No observation notes found.")
 
     def tag_rank(tags):  # within a day: "pre" first, then the systematic photos, then close-ups
         return 0 if "pre" in tags else 1 if "sys" in tags else 2
 
-    def panel():
-        try:
-            return st.container(border=True)
-        except TypeError:  # older Streamlit without bordered containers
-            return st.container()
+    def match_notes(sub):
+        """sub is in display order. Returns ({photo name: [(tech, date, text)]}, [(aq, tech, date, text) with no photo within 1 day])."""
+        by_name, loose = {}, []
+        if not all_notes or sub.empty:
+            return by_name, loose
+        days = sub["date"].dt.normalize()
+        lo, hi = days.min(), days.max()
+        photos = {}
+        for pos, (name, aq, dt) in enumerate(zip(sub["new_name"], sub["aquaria_id"], days)):
+            photos.setdefault(aq, []).append((dt, pos, name))
+        for aq, tech, nd, text in all_notes:
+            if aq not in photos:
+                continue
+            cands = [(abs((dt - nd).days), dt, pos, name) for dt, pos, name in photos[aq] if abs((dt - nd).days) <= 1]
+            if cands:  # nearest day wins; a tie goes to the earlier photo, then to the first one shown
+                by_name.setdefault(min(cands)[3], []).append((tech, nd, text))
+            elif lo <= nd <= hi:
+                loose.append((aq, tech, nd, text))
+        return by_name, loose
 
-    def week_text(wk):
-        return f"{wk:%b %d} – {wk + pd.Timedelta(days=6):%b %d, %Y}"
-
-    def show(sub, key, group, extra_aq=None):
-        """Photos in sections (one week / one aquarium), each box holding its own notes then its photos in rows."""
+    def show(sub, key, mode, headers=False):
+        """Photos as one continuous grid (4 per row). mode 'time' = by date then aquarium; 'aquarium' = by aquarium then date."""
         if sub.empty:
             st.info("No photos match these filters.")
             return
         aq_order = {a: i for i, a in enumerate(sorted(log["aquaria_id"].unique(), key=id_sort_key))}
         sub = sub.assign(_aq=sub["aquaria_id"].map(aq_order), _tag=sub["tags"].map(tag_rank))
         asc = not newest
-        if group == "week":
-            keys = ["week"]
-            order, ascending = ["week", "_aq", "date", "_tag", "new_name"], [asc, True, asc, True, True]
-        elif group == "aquarium":
-            keys = ["aquaria_id"]
+        if mode == "aquarium":
             order, ascending = ["_aq", "date", "_tag", "new_name"], [True, asc, True, True]
-        else:  # one section per aquarium per week
-            keys = ["aquaria_id", "week"]
-            order, ascending = ["_aq", "week", "date", "_tag", "new_name"], [True, asc, asc, True, True]
-        sub = sub.sort_values(order, ascending=ascending)
+        else:
+            order, ascending = ["date", "_aq", "_tag", "new_name"], [asc, True, True, True]
+        sub = sub.sort_values(order, ascending=ascending).reset_index(drop=True)
+        notes_by, loose = match_notes(sub)
 
-        sections = []
-        for _, g in sub.groupby(keys, sort=False):
-            first = g.iloc[0]
-            if group == "week":
-                title = f"Week of {week_text(first['week'])}"
-            else:
-                title = f"{first['aquaria_id']} · {first['treatment']} · {first['material']} {first['replicate']}"
-                if group == "aquarium_week":
-                    title += f" · week of {week_text(first['week'])}"
-            title += f"  ({len(g)} photo{'s' if len(g) != 1 else ''})"
-            notes = []
-            for aq_, wk_ in g[["aquaria_id", "week"]].drop_duplicates().itertuples(index=False):
-                notes += [(aq_,) + n for n in obs_by.get((aq_, wk_), [])]
-            notes.sort(key=lambda x: (aq_order.get(x[0], 0), x[1].lower(), x[2]))
-            sections.append((title, g, notes, first["week"]))
-        if extra_aq:  # weeks that have notes for this aquarium but no photos still get a box, so no note goes missing
-            have = {sec[3] for sec in sections}
-            for (aq_, wk_), lst in obs_by.items():
-                if aq_ == extra_aq and wk_ not in have:
-                    notes = sorted(((aq_,) + n for n in lst), key=lambda x: (x[1].lower(), x[2]))
-                    sections.append((f"Week of {week_text(wk_)}  (no photos this week)", sub.iloc[0:0], notes, wk_))
-            sections.sort(key=lambda sec: sec[3], reverse=newest)
-
-        pages, cur, n = [], [], 0  # pages hold whole sections, so a section is never split across pages
-        for sec in sections:
-            if cur and n + len(sec[1]) > PHOTOS_PER_PAGE:
-                pages.append(cur)
-                cur, n = [], 0
-            cur.append(sec)
-            n += len(sec[1])
-        pages.append(cur)
+        pages = [sub.iloc[i:i + PHOTOS_PER_PAGE] for i in range(0, len(sub), PHOTOS_PER_PAGE)]
         pg = st.number_input("Page", 1, len(pages), 1, key=key) if len(pages) > 1 else 1
         st.caption(f"{len(sub)} photos" + (f" · page {pg} of {len(pages)}" if len(pages) > 1 else "")
                    + (" · newest first" if newest else " · oldest first"))
         page = pages[pg - 1]
-        names = [n_ for _, g, _, _ in page for n_ in g["new_name"]]
+        names = list(page["new_name"])
         try:
             imgs = get_images(names)
         except ImportError as e:
@@ -2248,24 +2228,36 @@ def photos_tab():
                 st.warning(f"None of these photos were found in the Drive folder ({len(files)} files there). "
                            "Check the folder ID and that the renamed photos have finished syncing to Drive.")
             return
-        for title, g, notes, _ in page:
-            with panel():
-                st.markdown(f"**{title}**")
-                for aq_, tech_, d_, text_ in notes:
-                    show_note(aq_, tech_, d_, text_)
-                for i0 in range(0, len(g), 4):  # a fresh row of columns each time, so photos read left-to-right
-                    cols = st.columns(4)
-                    for c, (_, r) in zip(cols, g.iloc[i0:i0 + 4].iterrows()):
-                        with c:
-                            if r["new_name"] in imgs:
-                                caption = (f"{r['aquaria_id']} · {r['treatment']} · {r['material']} {r['replicate']} · "
-                                           f"{r['date']:%Y-%m-%d} · {' + '.join(r['tags'])}")
-                                try:
-                                    st.image(imgs[r["new_name"]], use_container_width=True, caption=caption)
-                                except TypeError:  # older Streamlit (e.g. 1.38) names this option differently
-                                    st.image(imgs[r["new_name"]], use_column_width=True, caption=caption)
-                            else:
-                                st.warning(f"Not found: {r['new_name']}")
+
+        def draw(chunk):
+            for i0 in range(0, len(chunk), 4):  # a fresh row of columns each time, so photos read left-to-right
+                cols = st.columns(4)
+                for c, (_, r) in zip(cols, chunk.iloc[i0:i0 + 4].iterrows()):
+                    with c:
+                        if r["new_name"] in imgs:
+                            caption = (f"{r['aquaria_id']} · {r['treatment']} · {r['material']} {r['replicate']} · "
+                                       f"{r['date']:%Y-%m-%d} · {' + '.join(r['tags'])}")
+                            try:
+                                st.image(imgs[r["new_name"]], use_container_width=True, caption=caption)
+                            except TypeError:  # older Streamlit (e.g. 1.38) names this option differently
+                                st.image(imgs[r["new_name"]], use_column_width=True, caption=caption)
+                        else:
+                            st.warning(f"Not found: {r['new_name']}")
+                        for tech_, d_, text_ in notes_by.get(r["new_name"], []):
+                            show_note(tech_, d_, text_)
+
+        if headers:  # one slim heading per aquarium, then its photos
+            for _, g in page.groupby("aquaria_id", sort=False):
+                first = g.iloc[0]
+                st.markdown(f"**{first['aquaria_id']} · {first['treatment']} · {first['material']} {first['replicate']}**")
+                draw(g)
+        else:
+            draw(page)
+
+        if loose:
+            with st.expander(f"📝 {len(loose)} observation note{'s' if len(loose) != 1 else ''} with no photo within 1 day"):
+                for aq_, tech_, d_, text_ in sorted(loose, key=lambda x: (x[2], id_sort_key(x[0]))):
+                    show_note(tech_, d_, text_, aq=aq_)
 
     st.caption("Photo tags: " + " · ".join(f"**{k}** = {v}" for k, v in PHOTO_TAG_HELP.items()) +
                ". A photo can have more than one tag (e.g. film + plastic).")
@@ -2294,7 +2286,7 @@ def photos_tab():
         sub = log[log["aquaria_id"] == a]
         st.write(f"**{a}** · {exp_of(a)} · {treat_of(a)} · {mat_of(a)} {rep_of(a)}")
         t = st.multiselect("Photo tags (empty = all)", types, format_func=tag_label, key="ph_t2")
-        show(with_tags(sub, t), "ph_p2", "week", extra_aq=a)
+        show(with_tags(sub, t), "ph_p2", "time")
     else:
         c1, c2, c3, c4 = st.columns(4)
         ex = c1.multiselect("Experiment", sorted(log["experiment"].unique()), key="ph_ex3")
@@ -2310,9 +2302,12 @@ def photos_tab():
             sub = sub[sub["material"].isin(ct)]
         if rp:
             sub = sub[sub["replicate"].isin(rp)]
-        by = st.radio("Group photos by", ["Week (compare tanks at the same time)", "Aquarium (each tank's own timeline)"],
-                      horizontal=True, key="ph_by3")
-        show(sub, "ph_p3", "week" if by.startswith("Week") else "aquarium_week")
+        by = st.radio("Order photos by", ["Date (compare tanks at the same time)", "Aquarium (each tank's own timeline)"],
+                      horizontal=True, key="ph_by3b")
+        if by.startswith("Date"):
+            show(sub, "ph_p3", "time")
+        else:
+            show(sub, "ph_p3", "aquarium", headers=True)
 
 
 # ----------------------------------------------------------------------------
