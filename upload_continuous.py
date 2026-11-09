@@ -5,12 +5,6 @@ Reads the LabVIEW CSV (read-only), finds rows newer than what is already in
 Supabase, and uploads them. Raw values are stored as-is; cleaning happens later
 in the dashboard.
 
-Setup: put a file named ".env" next to this script containing:
-    SUPABASE_URL=https://xxxxxxxx.supabase.co
-    SUPABASE_SERVICE_KEY=your-service-role-key
-    CSV_PATH=C:\\path\\to\\logger_file.csv
-    LOGGER_TZ=America/New_York
-
 Drive mode (no install on the LabVIEW PC): instead of CSV_PATH, set GDRIVE_FILE_ID and
 GOOGLE_SERVICE_ACCOUNT_JSON (see the GitHub Actions workflow, upload.yml).
 
@@ -75,6 +69,37 @@ logging.basicConfig(
 log = logging.getLogger("uploader")
 
 
+try:  # google-auth is only installed for Drive mode
+    from google.auth.exceptions import TransportError as _GoogleTransportError
+except ImportError:
+    _GoogleTransportError = OSError
+
+RETRY_STATUS = {429, 500, 502, 503, 504}   # temporary server-side problems worth trying again
+
+
+def request_with_retry(send, what, tries=4):
+    """Run send() (a function that makes one HTTP request and returns the response).
+    Network errors and temporary HTTP errors (429/5xx) are retried after 5, 15 and 45 seconds.
+    After the last try the final response is returned (so the caller's normal error handling runs)
+    or the final network error is raised."""
+    for attempt in range(1, tries + 1):
+        resp, error = None, None
+        try:
+            resp = send()
+            if resp.status_code not in RETRY_STATUS:
+                return resp
+            problem = f"HTTP {resp.status_code}"
+        except (requests.exceptions.RequestException, _GoogleTransportError, OSError) as e:
+            error, problem = e, repr(e)
+        if attempt == tries:
+            if resp is not None:
+                return resp
+            raise error
+        wait = 5 * 3 ** (attempt - 1)
+        log.warning("%s: %s - retrying in %ds (try %d of %d)", what, problem, wait, attempt, tries)
+        time.sleep(wait)
+
+
 def read_text_with_retry(path, tries=3):
     for attempt in range(tries):
         try:
@@ -96,15 +121,16 @@ def fetch_drive_text():
     )
     session = AuthorizedSession(creds)
     base = f"https://www.googleapis.com/drive/v3/files/{GDRIVE_FILE_ID}"
-    meta = session.get(
+    meta = request_with_retry(lambda: session.get(
         base,
         params={"fields": "name,mimeType,modifiedTime,size", "supportsAllDrives": "true"},
         timeout=60,
-    )
+    ), "Drive file info")
     meta.raise_for_status()
     meta = meta.json()
     log.info("Drive file '%s' modified %s (%s bytes)", meta["name"], meta["modifiedTime"], meta.get("size"))
-    r = session.get(base, params={"alt": "media", "supportsAllDrives": "true"}, timeout=300)
+    r = request_with_retry(lambda: session.get(
+        base, params={"alt": "media", "supportsAllDrives": "true"}, timeout=300), "Drive download")
     r.raise_for_status()
     return r.content.decode("utf-8-sig", errors="replace")
 
@@ -178,12 +204,12 @@ def check(r):
 
 
 def latest_ts_in_db():
-    r = requests.get(
+    r = request_with_retry(lambda: requests.get(
         f"{SUPABASE_URL}/rest/v1/{TABLE}",
         headers=HEADERS,
         params={"select": "ts", "order": "ts.desc", "limit": 1},
         timeout=30,
-    )
+    ), "Supabase latest timestamp")
     check(r)
     rows = r.json()
     return pd.Timestamp(rows[0]["ts"]) if rows else None
@@ -197,13 +223,14 @@ def upload(df):
     headers = {**HEADERS, "Content-Type": "application/json",
                "Prefer": "resolution=ignore-duplicates,return=minimal"}
     for i in range(0, len(rows), BATCH):
-        r = requests.post(
+        # Safe to retry: rows that already exist are ignored, never duplicated.
+        r = request_with_retry(lambda: requests.post(
             f"{SUPABASE_URL}/rest/v1/{TABLE}",
             headers=headers,
             params={"on_conflict": "ts"},
             data=json.dumps(rows[i:i + BATCH]),
             timeout=120,
-        )
+        ), f"Supabase upload rows {i + 1}-{min(i + BATCH, len(rows))}")
         check(r)
         log.info("uploaded rows %d-%d of %d", i + 1, min(i + BATCH, len(rows)), len(rows))
 
