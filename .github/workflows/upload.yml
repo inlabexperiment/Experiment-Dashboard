@@ -1,0 +1,37 @@
+# Save this in your repo as: .github/workflows/upload.yml
+name: Upload continuous data
+
+on:
+  schedule:
+    # Four tries an hour, at odd minutes (GitHub is busiest at :00 and :30). GitHub treats schedules as
+    # best-effort and may delay or skip runs; the script catches up on whatever was missed.
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:        # lets you run it manually from the Actions tab
+
+# Never run two uploads at once (more frequent runs could overlap). A new run waits for the current one.
+concurrency:
+  group: upload-continuous
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-uploader.txt
+
+      - run: pip install -r requirements-uploader.txt
+
+      - run: python upload_continuous.py
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          GDRIVE_FILE_ID: ${{ secrets.GDRIVE_FILE_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          LOGGER_TZ: ${{ secrets.LOGGER_TZ || 'America/New_York' }}
