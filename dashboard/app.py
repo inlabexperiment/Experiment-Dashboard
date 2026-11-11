@@ -139,6 +139,27 @@ MATERIAL_SHAPES = {
     "PS Bead": "circle", "PET Fiber": "triangle-down", "PE Fragment": "diamond", "Glass Bead": "square", "Mixed MP": "hexagram",
 }
 
+# --- Planned setpoints and light schedule, by month (used by the optional "Show planned temperature setpoints" and
+# "Shade lights-off periods" checkboxes on the Dashboard). EDIT THIS TABLE when the plan changes.
+# Key = "YYYY-MM". Values = (lights ON time, lights OFF time, Ambient water temp C, Elevated water temp C).
+# The lights come on in the evening ("On") and go off the next morning ("Off"), so the lights-OFF (grey) period is
+# from "Off" until "On" later the same day. Times are local clock time (DISPLAY_TZ). A treatment named "Ambient" follows the
+# Ambient setpoint; every other treatment (High Temperature, CO2 + High Temperature) follows the Elevated one.
+# The plan marks Feb and Mar 2027 Ambient as "3*" (= as low as the chillers can go); it is entered here as 3 and a footnote
+# is shown under the temperature plots (see CHILLER_LIMIT_MONTHS).
+SETPOINT_PLAN = {
+    "2026-08": ("17:30", "07:30", 23, 31), "2026-09": ("18:00", "06:00", 21, 29),
+    "2026-10": ("18:30", "05:30", 16, 24), "2026-11": ("19:00", "05:00", 10, 18),
+    "2026-12": ("19:30", "04:30", 6, 14),  "2027-01": ("19:30", "04:30", 4, 12),
+    "2027-02": ("19:00", "06:00", 3, 11),  "2027-03": ("18:30", "06:30", 3, 11),
+    "2027-04": ("17:30", "06:30", 4, 12),  "2027-05": ("17:00", "08:00", 9, 17),
+    "2027-06": ("16:30", "07:30", 15, 23), "2027-07": ("17:00", "08:00", 22, 30),
+    "2027-08": ("17:30", "07:30", 23, 31), "2027-09": ("18:00", "06:00", 21, 29),
+    "2027-10": ("18:30", "05:30", 16, 24),
+}
+CHILLER_LIMIT_MONTHS = {"2027-02", "2027-03"}   # months whose Ambient setpoint is the chillers' limit (footnote)
+SHADE_MAX_DAYS = 92   # grey shading is only drawn for date ranges up to this long (one rectangle per night)
+
 NICE_BUCKETS = [60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400]
 RESOLUTIONS = {
     "Auto": None, "Raw (1 min)": 60, "5 min": 300, "15 min": 900,
@@ -480,8 +501,48 @@ def palette_for(devices):
     return {}
 
 
+def _hm(text):
+    """'17:30' -> Timedelta since midnight."""
+    h, m = text.split(":")
+    return pd.Timedelta(hours=int(h), minutes=int(m))
+
+
+def setpoint_steps(x0, x1, which):
+    """Points for a step line of the planned temperature between x0 and x1 (naive local times).
+    which = "Ambient" or "elevated". The value changes on the 1st of each month; months with no plan leave a gap."""
+    idx = 2 if which == "Ambient" else 3
+    xs, ys = [], []
+    t, end = pd.Timestamp(x0), pd.Timestamp(x1)
+    while t < end:
+        nxt = min(t.normalize().replace(day=1) + pd.offsets.MonthBegin(1), end)
+        plan = SETPOINT_PLAN.get(f"{t:%Y-%m}")
+        if plan:
+            xs += [t, nxt]
+            ys += [plan[idx], plan[idx]]
+        elif xs and xs[-1] is not None:
+            xs.append(None)
+            ys.append(None)
+        t = nxt
+    return xs, ys
+
+
+def lights_off_intervals(x0, x1):
+    """(start, end) pairs, in naive local time, when the lights are planned to be off between x0 and x1."""
+    out = []
+    start, end = pd.Timestamp(x0), pd.Timestamp(x1)
+    day = start.normalize()
+    while day < end:
+        plan = SETPOINT_PLAN.get(f"{day:%Y-%m}")
+        if plan:
+            a, b = max(day + _hm(plan[1]), start), min(day + _hm(plan[0]), end)   # off in the morning -> on in the evening
+            if a < b:
+                out.append((a, b))
+        day += pd.Timedelta(days=1)
+    return out
+
+
 def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param, manual_df, avg_mode,
-                 manual_only=False, connect=False):
+                 manual_only=False, connect=False, show_setpoints=False, show_lights=False):
     fig = go.Figure()
     palette = palette_for(devices)
     sensor_devs = [d for d in devices if prefix == "temp" or d in CO2_DEVICES]
@@ -539,11 +600,32 @@ def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param
                 ))
                 n_traces += 1
 
+    # --- optional planned setpoints (temperature plots only): one dashed step line per treatment ---
+    if show_setpoints and prefix == "temp":
+        for treat in dict.fromkeys(treat_of(f"{d}C") for d in sensor_devs):
+            xs, ys = setpoint_steps(x_range[0], x_range[1], "Ambient" if treat == "Ambient" else "elevated")
+            if any(y is not None for y in ys):
+                fig.add_trace(go.Scatter(
+                    x=xs, y=ys, mode="lines", connectgaps=False, legendgroup=treat,
+                    name=f"{treat} - setpoint (plan)",
+                    line=dict(color=palette.get(treat, FALLBACK_COLOR), width=1.5, dash="dash"),
+                    hovertemplate=f"<b>{treat} setpoint</b><br>%{{x|%b %d}}: %{{y:g}} C<extra></extra>"))
+
+    # --- optional grey background for the planned lights-off periods (drawn behind everything) ---
+    shapes = []
+    if show_lights:
+        shapes = [dict(type="rect", xref="x", yref="paper", x0=a, x1=b, y0=0, y1=1,
+                       fillcolor="rgba(128,128,128,0.18)", line_width=0, layer="below")
+                  for a, b in lights_off_intervals(x_range[0], x_range[1])]
+        if shapes:  # a dummy point so "Lights off (plan)" shows up in the legend
+            fig.add_trace(go.Scatter(x=[None], y=[None], mode="markers", name="Lights off (plan)", hoverinfo="skip",
+                                     marker=dict(symbol="square", size=12, color="rgba(128,128,128,0.35)")))
+
     layout = dict(
         title=dict(text=title, font=dict(size=16)),
         height=460, margin=dict(l=10, r=10, t=40, b=10), hovermode="closest",
         yaxis=dict(title=ytitle), xaxis=dict(range=x_range),
-        legend=dict(orientation="h", y=-0.15, groupclick="toggleitem"),
+        legend=dict(orientation="h", y=-0.15, groupclick="toggleitem"), shapes=shapes,
     )
     if overlay_param and not same_axis:
         layout["yaxis2"] = dict(title=overlay_param, overlaying="y", side="right", showgrid=False)
@@ -642,6 +724,21 @@ def continuous_section():
     ov_co2 = c2.selectbox("Overlay manual data on CO2 plots", ["None"] + MANUAL_PARAMS, key="ov_co2")
     line_mode = c3.radio("Sensor lines", ["Each device", "Treatment average"], horizontal=True)
     avg_mode = line_mode == "Treatment average"
+    # Optional extras from SETPOINT_PLAN (off by default).
+    o1, o2 = st.columns(2)
+    show_sp = o1.checkbox("Show planned temperature setpoints", key="show_sp",
+                          help="Dashed lines on the temperature plots: the target water temperature for each treatment, by month.")
+    show_lights = o2.checkbox("Shade lights-off periods", key="show_lights",
+                              help="Grey background on the sensor plots when the lights are planned to be off.")
+    lights_ok = (end_d - start_d).days <= SHADE_MAX_DAYS
+    # Footnote needed if setpoints are shown and the date range touches a month where Ambient is the chillers' limit.
+    limit_note = show_sp and start_d <= end_d and any(
+        str(m) in CHILLER_LIMIT_MONTHS for m in pd.period_range(start_d, end_d, freq="M"))
+    if show_lights and not lights_ok:
+        st.caption(f"Lights shading is only drawn for date ranges of {SHADE_MAX_DAYS} days or less.")
+    if show_sp or show_lights:
+        st.caption(f"Plan values cover {min(SETPOINT_PLAN)} to {max(SETPOINT_PLAN)} (SETPOINT_PLAN in app.py); "
+                   "nothing is drawn for dates outside that.")
 
     manual = {}
     try:
@@ -669,8 +766,12 @@ def continuous_section():
             fig, _, _ = build_figure(
                 df, prefix, devs, [s_utc.tz_convert(DISPLAY_TZ).tz_localize(None), e_utc.tz_convert(DISPLAY_TZ).tz_localize(None)],
                 pd.Timedelta(seconds=max(15 * 60, 5 * bucket)), ytitle, title,
-                None if ov == "None" else ov, manual[prefix], avg_mode)
+                None if ov == "None" else ov, manual[prefix], avg_mode,
+                show_setpoints=show_sp, show_lights=show_lights and lights_ok)
             st.plotly_chart(fig, use_container_width=True)
+            if prefix == "temp" and limit_note:
+                st.caption("* The Ambient setpoint of 3 C in Feb and Mar 2027 is as low as the chillers can go, "
+                           "so ambient tanks may sit above the line.")
             dead = [f"{d}C" for d in sdevs if not df.empty and df[f"{prefix}_{d}c"].notna().sum() == 0]
             if dead:
                 st.caption(f"No valid sensor readings in this window for: {', '.join(dead)}")
