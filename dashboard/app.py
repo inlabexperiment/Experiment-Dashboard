@@ -1140,8 +1140,10 @@ def entry_tab():
         st.caption(f"{len(existing_ids)} aquaria already saved for {sample_date}. They are shown below; "
                    "saving replaces everything for this date with what is in the table.")
     sig = hashlib.md5(("|".join(ids) + str(sample_date) + "|".join(cols)).encode()).hexdigest()[:10]
-    cfg = {"aquarium_id": st.column_config.SelectboxColumn("Aquarium", options=ALL_IDS + [REPL_ID], required=True,
-                                                           width="small", help="REPL = replenishment water")}
+    # pinned=True keeps the Aquarium column in view while scrolling sideways (same as the observation sheet;
+    # _col drops the option on older Streamlit versions that don't support it).
+    cfg = {"aquarium_id": _col(st.column_config.SelectboxColumn, "Aquarium", options=ALL_IDS + [REPL_ID], required=True,
+                               width="small", pinned=True, help="REPL = replenishment water. Stays in view while you scroll sideways")}
     cfg["Time"] = st.column_config.TextColumn(
         "Time", max_chars=8, width="small",
         help="e.g. 13:45 or 1:45 PM. Times typed without AM/PM are read as 24-hour.")
