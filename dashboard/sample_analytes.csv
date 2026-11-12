@@ -18,7 +18,8 @@ Macroplastics,Settling Velocity,SETL,Swatch,,Process same day
 Macroplastics,Tensile,TENS,Swatch,,Refrigerate until dried
 Macroplastics,SEM,SEM,Swatch,,Refrigerate
 Macroplastics,FTIR/TGA/DSC,FTIR,Swatch,,Refrigerate
-Macroplastics,Process,PROC,Sediment,,?
+Macroplastics,Process,PROC,Sediment,,Process immediately
+Macroplastics,Process,PROC,Swatch,,Process immediately
 Macroplastics,Sediment MP,SMP,Sediment,,Refrigerate until dried
 Macroplastics,16S,16S,Sediment,,Freeze -80
 Macroplastics,Chronic Tox,CTOX,Sediment,,Refrigerate
@@ -34,7 +35,7 @@ Microplastics,Acute Tox F,ATF,Water,Filtered (0.45 um),Refrigerate
 Microplastics,GCMS,GCMS,Water,,Refrigerate
 Microplastics,Metals,METL,Water,Filtered (0.2 um) and acidified (1% HNO3),Refrigerate
 Microplastics,Water MP,WMP,Water,,Add IPA or Refrigerate
-Microplastics,Process,PROC,Sediment,,?
+Microplastics,Process,PROC,Sediment,,Process immediately
 Microplastics,Sediment MP,SMP,Sediment,,Refrigerate until dried
 Microplastics,16S,16S,Sediment,,Freeze -80
 Microplastics,Chronic Tox,CTOX,Sediment,,Refrigerate
