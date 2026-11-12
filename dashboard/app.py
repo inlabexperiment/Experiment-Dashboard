@@ -73,13 +73,20 @@ MANUAL_PARAMS = split_list(_params) if _params else DEFAULT_PARAMS
 # Columns to hide from the data-entry table (they stay available for plots and for dates that already have values)
 _hidden = secret("HIDE_FROM_ENTRY")  # optional, semicolon-separated
 HIDDEN_ENTRY = set(split_list(_hidden)) if _hidden else set()
-ENTRY_PARAMS = [p for p in MANUAL_PARAMS if p not in HIDDEN_ENTRY]
+# Record-only parameter: entered on the Enter data page and listed on the Manual data page (with its Notes), but NOT offered
+# for plotting, because the plot dropdowns use MANUAL_PARAMS. It is stored in the `measurements` table like any other
+# parameter, so no extra SQL is needed. One value per aquarium per date (if water is added twice, enter the total).
+REPLENISH_PARAM = "Replenishment volume (mL)"
+RECORD_ONLY_PARAMS = [REPLENISH_PARAM]
+ENTRY_PARAMS = ([p for p in MANUAL_PARAMS if p not in HIDDEN_ENTRY]
+                + [p for p in RECORD_ONLY_PARAMS if p not in MANUAL_PARAMS and p not in HIDDEN_ENTRY])
 # Short column headers for the data-entry table (the grid can't wrap long headers). The full name is
 # shown when you hover the header, and the stored parameter names are unchanged. Edit freely.
 ENTRY_LABELS = {
     "CO2 (ppm)": "CO2 ppm", "DO (mg/L)": "DO mg/L", "SpC (field sensor, uS/cm)": "SpC field",
     "SpC (pocket pro, uS/cm)": "SpC pocket", "Salinity (ppt)": "Sal ppt", "TDS (ppm)": "TDS ppm",
     "Temperature (C)": "Temp C", "pH": "pH", "Turbidity (NTU)": "Turbidity NTU",
+    REPLENISH_PARAM: "Water added mL",
 }
 
 # Observation sheets. The dropdown choices below are plain text in the database, so you can change them
@@ -1126,6 +1133,9 @@ def entry_tab():
         base.loc[base["aquarium_id"] == aq, "Notes"] = str(n)
 
     st.markdown("**2. Type the values** (Tab / Enter to move; leave blanks empty)")
+    st.caption(f"Replenishment water: enter the volume added to each aquarium (mL) in the \"{ENTRY_LABELS[REPLENISH_PARAM]}\" "
+               "column and the water source in Notes. It is recorded and listed on the Manual data page but not plotted. "
+               "One volume per aquarium per date: if water was added more than once, enter the total and say so in Notes.")
     if existing_ids:
         st.caption(f"{len(existing_ids)} aquaria already saved for {sample_date}. They are shown below; "
                    "saving replaces everything for this date with what is in the table.")
@@ -1139,7 +1149,8 @@ def entry_tab():
         cfg[p] = st.column_config.NumberColumn(ENTRY_LABELS.get(p, p), help=p, format="%g")
     cfg["Notes"] = st.column_config.TextColumn(
         "Notes", max_chars=500, width="large",
-        help="Optional comment about this aquarium on this date. Needs at least one value in the row to be saved.")
+        help="Optional comment about this aquarium on this date (e.g. the source of any replenishment water). "
+             "Needs at least one value in the row to be saved.")
     edited = st.data_editor(
         base, key=f"sheet_{sig}_{st.session_state.get('save_n', 0)}", num_rows="dynamic",
         hide_index=True, use_container_width=True, column_config=cfg,
