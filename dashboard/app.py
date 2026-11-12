@@ -1074,6 +1074,41 @@ def dashboard_tab():
 # ----------------------------------------------------------------------------
 # Page: Enter data
 # ----------------------------------------------------------------------------
+def apply_editor_state(base, state):
+    """Rebuild what the Enter data table currently shows: the table it was given plus the edits Streamlit records in
+    st.session_state[<editor key>] (its documented keys: edited_rows, added_rows, deleted_rows)."""
+    df = base.copy().reset_index(drop=True)
+    state = state or {}
+    for pos, changes in (state.get("edited_rows") or {}).items():
+        pos = int(pos)
+        if 0 <= pos < len(df):
+            for col, val in changes.items():
+                if col in df.columns:
+                    df.at[pos, col] = val
+    gone = [int(i) for i in (state.get("deleted_rows") or []) if 0 <= int(i) < len(df)]
+    df = df.drop(index=gone)
+    added = state.get("added_rows") or []
+    if added:
+        df = pd.concat([df, pd.DataFrame(added).reindex(columns=df.columns)], ignore_index=True)
+    return df.reset_index(drop=True)
+
+
+def quick_fill_volume(df, cols, pick, vol, keep_existing):
+    """Put `vol` mL in the replenishment column for every row whose aquarium contains one of the `pick` contents
+    (from metadata.csv). Rows that already have a volume are left alone if keep_existing. Also refreshes the
+    read-only Contents / Treatment columns, so rows added by hand get them too. Returns (new table, rows filled)."""
+    cur = df.copy()
+    ids = list(cur["aquarium_id"])
+    cur["Contents"] = [mat_of(a) if isinstance(a, str) else None for a in ids]
+    cur["Treatment"] = [treat_of(a) if isinstance(a, str) else None for a in ids]
+    mask = pd.Series([isinstance(a, str) and a != REPL_ID and mat_of(a) in pick for a in ids], index=cur.index)
+    cur[cols] = cur[cols].apply(pd.to_numeric, errors="coerce").astype("float64")
+    if keep_existing:
+        mask &= cur[REPLENISH_PARAM].isna()
+    cur.loc[mask, REPLENISH_PARAM] = float(vol)
+    return cur, int(mask.sum())
+
+
 def entry_tab():
     if not IS_EDITOR:
         st.error("Editor access is required.")
@@ -1115,6 +1150,9 @@ def entry_tab():
 
     base = pd.DataFrame({
         "aquarium_id": pd.Series(ids, dtype="object"),
+        # Read-only reference columns from metadata.csv: what is in each aquarium (not saved to the database)
+        "Contents": pd.Series([mat_of(a) for a in ids], dtype="object"),
+        "Treatment": pd.Series([treat_of(a) for a in ids], dtype="object"),
         "Time": pd.Series([None] * len(ids), dtype="object"),
     })
     times = existing.dropna(subset=["sample_time"]).groupby("aquarium_id")["sample_time"].first()
@@ -1140,10 +1178,45 @@ def entry_tab():
         st.caption(f"{len(existing_ids)} aquaria already saved for {sample_date}. They are shown below; "
                    "saving replaces everything for this date with what is in the table.")
     sig = hashlib.md5(("|".join(ids) + str(sample_date) + "|".join(cols)).encode()).hexdigest()[:10]
+    # The editor key changes (fill_n) whenever Quick fill rebuilds the table, which resets the editor to the new values.
+    ekey = f"sheet_{sig}_{st.session_state.get('save_n', 0)}_{st.session_state.get('fill_n', 0)}"
+    seed = st.session_state.get("entry_seed")
+    if seed and seed["sig"] == sig:
+        base = seed["df"].copy()   # the table as left by the last Quick fill (it kept everything typed before it)
+
+    # --- Quick fill: same replenishment volume for every aquarium with the chosen contents ---
+    if REPLENISH_PARAM in cols:
+        with st.container(border=True):
+            st.markdown("**Quick fill: replenishment volume** (applies to the aquaria listed in the table below)")
+            if st.session_state.get("fill_msg"):
+                st.success(st.session_state.pop("fill_msg"))
+            present = sorted({mat_of(a) for a in base["aquarium_id"] if isinstance(a, str) and a != REPL_ID})
+            if not present:
+                st.caption("Choose aquaria in step 1 first.")
+            else:
+                f1, f2, f3 = st.columns([1, 3, 2])
+                vol = f1.number_input("Volume (mL)", min_value=0.0, value=250.0, step=10.0, format="%g", key="fill_vol")
+                pick = f2.multiselect(
+                    "Add to aquaria containing", present, default=present,
+                    key="fill_pick_" + hashlib.md5("|".join(present).encode()).hexdigest()[:8],
+                    help="Remove the contents that did NOT get water, e.g. take out Mixed MP.")
+                keep = f3.checkbox("Don't overwrite volumes already entered", value=True, key="fill_keep")
+                if st.button("Fill volume", disabled=not pick):
+                    cur = apply_editor_state(base, st.session_state.get(ekey))   # keep whatever was typed so far
+                    cur, n_filled = quick_fill_volume(cur, cols, pick, vol, keep)
+                    st.session_state["entry_seed"] = {"sig": sig, "df": cur}
+                    st.session_state["fill_n"] = st.session_state.get("fill_n", 0) + 1
+                    st.session_state["fill_msg"] = (f"Filled {n_filled} aquarium{'s' if n_filled != 1 else ''} with {vol:g} mL."
+                                                    + (" Rows that already had a volume were left as they were." if keep else ""))
+                    st.rerun()
     # pinned=True keeps the Aquarium column in view while scrolling sideways (same as the observation sheet;
     # _col drops the option on older Streamlit versions that don't support it).
     cfg = {"aquarium_id": _col(st.column_config.SelectboxColumn, "Aquarium", options=ALL_IDS + [REPL_ID], required=True,
                                width="small", pinned=True, help="REPL = replenishment water. Stays in view while you scroll sideways")}
+    cfg["Contents"] = _col(st.column_config.TextColumn, "Contents", disabled=True, width="small", pinned=True,
+                           help="What is in this aquarium (from metadata.csv). Read-only; stays in view while you scroll sideways.")
+    cfg["Treatment"] = st.column_config.TextColumn("Treatment", disabled=True, width="medium",
+                                                   help="Read-only, from metadata.csv.")
     cfg["Time"] = st.column_config.TextColumn(
         "Time", max_chars=8, width="small",
         help="e.g. 13:45 or 1:45 PM. Times typed without AM/PM are read as 24-hour.")
@@ -1154,7 +1227,7 @@ def entry_tab():
         help="Optional comment about this aquarium on this date (e.g. the source of any replenishment water). "
              "Needs at least one value in the row to be saved.")
     edited = st.data_editor(
-        base, key=f"sheet_{sig}_{st.session_state.get('save_n', 0)}", num_rows="dynamic",
+        base, key=ekey, num_rows="dynamic",
         hide_index=True, use_container_width=True, column_config=cfg,
     )
 
@@ -1195,6 +1268,7 @@ def entry_tab():
                 n = rpc("save_measurements", {"p_date": str(sample_date), "p_rows": rows})
                 clear_manual_caches()
                 st.session_state["save_n"] = st.session_state.get("save_n", 0) + 1
+                st.session_state.pop("entry_seed", None)   # forget any Quick fill table; the saved data is reloaded
                 st.session_state["flash"] = f"Saved {n} values for {sample_date}."
                 st.rerun()
             except RuntimeError as e:
