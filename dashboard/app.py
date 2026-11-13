@@ -77,7 +77,13 @@ HIDDEN_ENTRY = set(split_list(_hidden)) if _hidden else set()
 # for plotting, because the plot dropdowns use MANUAL_PARAMS. It is stored in the `measurements` table like any other
 # parameter, so no extra SQL is needed. One value per aquarium per date (if water is added twice, enter the total).
 REPLENISH_PARAM = "Replenishment volume (mL)"
-RECORD_ONLY_PARAMS = [REPLENISH_PARAM]
+EXTRA_WATER_PARAM = "Extra water removed (mL)"     # spills, or water deliberately taken for processing (not a sample)
+SWATCH_LOST_PARAM = "Swatches lost (count)"        # swatches discarded / dropped (not a sample)
+# Mixed aquaria hold several swatch types, so lost swatches are entered per type there (single-type aquaria can just use
+# "Swatches lost (count)").
+SWATCH_TYPES = ["CA", "PP", "PS"]
+SWATCH_LOST_BY_TYPE = {t: f"Swatches lost: {t} (count)" for t in SWATCH_TYPES}
+RECORD_ONLY_PARAMS = [REPLENISH_PARAM, EXTRA_WATER_PARAM, SWATCH_LOST_PARAM] + list(SWATCH_LOST_BY_TYPE.values())
 ENTRY_PARAMS = ([p for p in MANUAL_PARAMS if p not in HIDDEN_ENTRY]
                 + [p for p in RECORD_ONLY_PARAMS if p not in MANUAL_PARAMS and p not in HIDDEN_ENTRY])
 # Short column headers for the data-entry table (the grid can't wrap long headers). The full name is
@@ -86,7 +92,8 @@ ENTRY_LABELS = {
     "CO2 (ppm)": "CO2 ppm", "DO (mg/L)": "DO mg/L", "SpC (field sensor, uS/cm)": "SpC field",
     "SpC (pocket pro, uS/cm)": "SpC pocket", "Salinity (ppt)": "Sal ppt", "TDS (ppm)": "TDS ppm",
     "Temperature (C)": "Temp C", "pH": "pH", "Turbidity (NTU)": "Turbidity NTU",
-    REPLENISH_PARAM: "Water added mL",
+    REPLENISH_PARAM: "Water added mL", EXTRA_WATER_PARAM: "Extra out mL", SWATCH_LOST_PARAM: "Swatches lost",
+    **{p: f"Lost {t}" for t, p in SWATCH_LOST_BY_TYPE.items()},
 }
 
 # Observation sheets. The dropdown choices below are plain text in the database, so you can change them
@@ -1093,8 +1100,8 @@ def apply_editor_state(base, state):
     return df.reset_index(drop=True)
 
 
-def quick_fill_volume(df, cols, pick, vol, keep_existing):
-    """Put `vol` mL in the replenishment column for every row whose aquarium contains one of the `pick` contents
+def quick_fill_volume(df, cols, pick, vol, keep_existing, col=REPLENISH_PARAM):
+    """Put `vol` in column `col` (a record-only column such as replenishment volume) for every row whose aquarium contains one of the `pick` contents
     (from metadata.csv). Rows that already have a volume are left alone if keep_existing. Also refreshes the
     read-only Contents / Treatment columns, so rows added by hand get them too. Returns (new table, rows filled)."""
     cur = df.copy()
@@ -1104,8 +1111,8 @@ def quick_fill_volume(df, cols, pick, vol, keep_existing):
     mask = pd.Series([isinstance(a, str) and a != REPL_ID and mat_of(a) in pick for a in ids], index=cur.index)
     cur[cols] = cur[cols].apply(pd.to_numeric, errors="coerce").astype("float64")
     if keep_existing:
-        mask &= cur[REPLENISH_PARAM].isna()
-    cur.loc[mask, REPLENISH_PARAM] = float(vol)
+        mask &= cur[col].isna()
+    cur.loc[mask, col] = float(vol)
     return cur, int(mask.sum())
 
 
@@ -1184,30 +1191,35 @@ def entry_tab():
     if seed and seed["sig"] == sig:
         base = seed["df"].copy()   # the table as left by the last Quick fill (it kept everything typed before it)
 
-    # --- Quick fill: same replenishment volume for every aquarium with the chosen contents ---
-    if REPLENISH_PARAM in cols:
+    # --- Quick fill: the same amount in one column (replenishment, extra water out, swatches lost) for every aquarium
+    # with the chosen contents ---
+    fill_cols = [c for c in RECORD_ONLY_PARAMS if c in cols]
+    if fill_cols:
         with st.container(border=True):
-            st.markdown("**Quick fill: replenishment volume** (applies to the aquaria listed in the table below)")
+            st.markdown("**Quick fill** (applies to the aquaria listed in the table below)")
             if st.session_state.get("fill_msg"):
                 st.success(st.session_state.pop("fill_msg"))
             present = sorted({mat_of(a) for a in base["aquarium_id"] if isinstance(a, str) and a != REPL_ID})
             if not present:
                 st.caption("Choose aquaria in step 1 first.")
             else:
-                f1, f2, f3 = st.columns([1, 3, 2])
-                vol = f1.number_input("Volume (mL)", min_value=0.0, value=250.0, step=10.0, format="%g", key="fill_vol")
+                f0, f1, f2, f3 = st.columns([2, 1, 3, 2])
+                fcol = f0.selectbox("Column to fill", fill_cols, format_func=lambda c: ENTRY_LABELS.get(c, c), key="fill_col")
+                vol = f1.number_input("Amount", min_value=0.0, value=1.0 if "count" in fcol else 250.0, step=1.0 if "count" in fcol else 10.0,
+                                      format="%g", key=f"fill_vol_{fcol}")
                 pick = f2.multiselect(
                     "Add to aquaria containing", present, default=present,
                     key="fill_pick_" + hashlib.md5("|".join(present).encode()).hexdigest()[:8],
-                    help="Remove the contents that did NOT get water, e.g. take out Mixed MP.")
-                keep = f3.checkbox("Don't overwrite volumes already entered", value=True, key="fill_keep")
-                if st.button("Fill volume", disabled=not pick):
+                    help="Remove the contents that did NOT get it, e.g. take out Mixed MP.")
+                keep = f3.checkbox("Don't overwrite values already entered", value=True, key="fill_keep")
+                if st.button("Fill", disabled=not pick):
                     cur = apply_editor_state(base, st.session_state.get(ekey))   # keep whatever was typed so far
-                    cur, n_filled = quick_fill_volume(cur, cols, pick, vol, keep)
+                    cur, n_filled = quick_fill_volume(cur, cols, pick, vol, keep, fcol)
                     st.session_state["entry_seed"] = {"sig": sig, "df": cur}
                     st.session_state["fill_n"] = st.session_state.get("fill_n", 0) + 1
-                    st.session_state["fill_msg"] = (f"Filled {n_filled} aquarium{'s' if n_filled != 1 else ''} with {vol:g} mL."
-                                                    + (" Rows that already had a volume were left as they were." if keep else ""))
+                    st.session_state["fill_msg"] = (f"Filled {n_filled} aquarium{'s' if n_filled != 1 else ''} with {vol:g} in "
+                                                    f"\"{ENTRY_LABELS.get(fcol, fcol)}\"."
+                                                    + (" Rows that already had a value were left as they were." if keep else ""))
                     st.rerun()
     # pinned=True keeps the Aquarium column in view while scrolling sideways (same as the observation sheet;
     # _col drops the option on older Streamlit versions that don't support it).
@@ -1345,9 +1357,30 @@ TYPE_LETTERS = {"Water": "W", "Sediment": "S", "Swatch": "P"}
 EXTERNAL_SOURCES = {"Input water": ("Water", "InputWater"), "Input sediment": ("Sediment", "InputSediment"),
                     "Replenishment water": ("Water", "ReplenishWater")}
 SAMPLE_COLS = ["id", "sample_id", "collection_date", "timepoint", "experiment", "aquarium_id", "treatment", "contents",
-               "sample_part", "replicate", "sample_type", "analyte", "processing", "storage_requirement", "storage_location",
+               "sample_part", "replicate", "sample_type", "analyte", "volume_ml", "quantity", "processing", "storage_requirement", "storage_location",
                "storage_detail", "date_processed", "processed_by", "notes"]
-EDIT_COLS = ["storage_location", "storage_detail", "date_processed", "processed_by", "notes"]
+EDIT_COLS = ["storage_location", "storage_detail", "date_processed", "processed_by", "notes", "volume_ml", "quantity"]
+
+# --- Water, sediment and plastic balance (Samples page > "Water, sediment & plastic" tab). EDIT THESE per experiment. ---
+# Everything logged on an experiment's T0 date (samples, probe data, replenishment) is ignored: it happened before the
+# plastics went in, at the starting volume. Each aquarium starts at water_ml.
+#   sediment_ml   starting sediment per aquarium in mL (None = unknown: only the mL removed is shown)
+#   probe         "always"        = WB_PROBE_ML is removed on every date the aquarium has data entered (not returned)
+#                 "unless_sampled" = the probe water is put back, so it only counts on dates that aquarium also had a
+#                                    sample logged
+#   microplastics True = also show the estimated share of microplastics removed (assumes they are mixed through the sediment)
+#   swatches      starting number of swatches per aquarium, by swatch type / Contents (None = not tracked)
+#   swatch_mixes  Contents that hold several swatch types, each starting at the numbers above: a Mixed aquarium has
+#                 CA, PP and PS, each tracked separately (swatch samples of a Mixed aquarium need a part: PP / CA / PS)
+# Macroplastics started at about 3000 mL and was topped up toward 4000 mL later: enter that top-up as the
+# "Replenishment volume (mL)" on the Enter data page (it counts as added water and dilutes the original water).
+WB_PROBE_ML = 40.0
+WB_SETTINGS = {
+    "Microplastics": dict(water_ml=4000.0, sediment_ml=361.0, probe="always", microplastics=True, swatches=None,
+                          swatch_mixes={}),
+    "Macroplastics": dict(water_ml=3000.0, sediment_ml=361.0, probe="unless_sampled", microplastics=False,
+                          swatches={"CA": 32, "PP": 28, "PS": 28, "Wood": 28}, swatch_mixes={"Mixed": ["CA", "PP", "PS"]}),
+}
 
 
 def find_ref(name):
@@ -1380,6 +1413,8 @@ def load_samples():
         if c not in df:
             df[c] = None
     df = df[SAMPLE_COLS].copy()
+    for c in ("volume_ml", "quantity"):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
     for c in ("collection_date", "date_processed"):
         conv = pd.to_datetime(df[c], errors="coerce")
         df[c] = [d.date() if pd.notna(d) else None for d in conv]
@@ -1473,8 +1508,37 @@ def split_rules(df):
             for _, r in df.iterrows()}
 
 
+def analyte_number(a, col):
+    """A number from an analyte-list row (e.g. the 'Volume (mL)' or 'Swatches removed' column of sample_analytes.csv),
+    or None if the column is missing, blank or not a number."""
+    try:
+        v = float(str(a.get(col, "")).strip())
+    except ValueError:
+        return None
+    return v if v == v and v >= 0 else None
+
+
+def analyte_volume(a):
+    return analyte_number(a, "Volume (mL)")
+
+
+def analyte_quantity(a, material=None):
+    """Swatches taken for an analyte-list row. CA swatches (cigarette butts) are smaller, so a row can have an extra column
+    'Swatches removed (CA)' that is used instead of 'Swatches removed' for that material (any 'Swatches removed (<type>)'
+    column works the same way). Blank override = fall back to the general column."""
+    if material:
+        want = f"swatches removed ({str(material).strip().lower()})"
+        for col in a.index:
+            if str(col).strip().lower() == want:
+                v = analyte_number(a, col)
+                if v is not None:
+                    return v
+    return analyte_number(a, "Swatches removed")
+
+
 def build_sample_rows(exp, collected, units, analytes, notes, storage, splits=None):
     splits = splits or {}
+    has_qty = any(str(c).strip().lower().startswith("swatches removed") for c in analytes.columns)
     tp = timepoint_label(collected, T0_DATES[exp])
     rows = []
     for u in units:
@@ -1493,6 +1557,10 @@ def build_sample_rows(exp, collected, units, analytes, notes, storage, splits=No
                     "storage_requirement": a["Storage Requirement"] or None,
                     "storage_location": loc or None, "storage_detail": detail or None, "notes": notes or None,
                 })
+                if "Volume (mL)" in a.index:   # sample_analytes.csv has a volume column: save it with each sample
+                    rows[-1]["volume_ml"] = analyte_volume(a)
+                if has_qty:   # number of swatches taken (can be a fraction such as 0.5); CA can have its own column
+                    rows[-1]["quantity"] = analyte_quantity(a, part if part is not None else u["contents"])
     return rows
 
 
@@ -1577,6 +1645,17 @@ def log_collection(refs):
         st.caption(f"{n_parts} of these are separate part samples (e.g. Mixed swatches are split into PP / CA / PS), "
                    "which is why the total is higher than aquaria × analytes.")
     st.caption("Example ID: " + preview[0]["sample_id"])
+    if "Volume (mL)" in sel.columns and mode != "external":
+        v_w = sum(analyte_volume(r) or 0 for _, r in sel.iterrows() if r["Sample Type"] == "Water")
+        v_s = sum(analyte_volume(r) or 0 for _, r in sel.iterrows() if r["Sample Type"] == "Sediment")
+        if v_w or v_s:
+            st.caption(f"This removes about {v_w:g} mL of water and {v_s:g} mL of sediment from each aquarium "
+                       "(from Volume (mL) in sample_analytes.csv).")
+    if any(str(c).startswith("Swatches removed") for c in sel.columns) and mode != "external":
+        q = sum(analyte_quantity(r) or 0 for _, r in sel.iterrows() if r["Sample Type"] == "Swatch")
+        if q:
+            st.caption(f"This removes {q:g} swatch(es) from each aquarium (from Swatches removed in sample_analytes.csv; "
+                       "types with their own column, such as CA, use that amount instead).")
 
     st.markdown("**Where are they stored?** (optional - you can also fill this in later from the Sample list)")
     store_df = pd.DataFrame({
@@ -1683,6 +1762,10 @@ def sample_list(refs):
     cfg = {
         "id": None,
         "Delete?": st.column_config.CheckboxColumn("Delete?", help="Tick to remove a sample logged by mistake"),
+        "volume_ml": st.column_config.NumberColumn("Volume (mL)", min_value=0, format="%g",
+                                                   help="Volume removed for this sample; used by the Water, sediment & plastic tab"),
+        "quantity": st.column_config.NumberColumn("Swatches removed", min_value=0, format="%g",
+                                                  help="Number of swatches taken (can be a fraction); used by the balance tab"),
         "storage_location": st.column_config.SelectboxColumn("Storage location", options=opts),
         "storage_detail": st.column_config.TextColumn("Storage detail (shelf / box)"),
         "date_processed": st.column_config.DateColumn("Date processed", format="YYYY-MM-DD"),
@@ -1738,6 +1821,243 @@ def sample_list(refs):
                 st.error(str(e))
 
 
+def water_balance(exp, aquaria, samples, manual, start, as_of):
+    """Estimated water / sediment / swatch budget per aquarium for one experiment, from `start` (its T0) to `as_of`.
+    Anything logged on `start` itself is ignored. Settings come from WB_SETTINGS.
+    Water: each aquarium starts at water_ml. On each date the water removed comes off first (sample volumes, extra water
+    removed, and the probe water if it is not returned), taking the same share of the ORIGINAL water with it; then
+    replenishment water is added (it counts as no original water).
+    Sediment: total sample volume removed. Swatches: starting number - swatches taken in samples - swatches lost.
+    Returns (summary table, {aquarium: ledger table}, samples with no volume, swatch samples with no count)."""
+    cfg = WB_SETTINGS[exp]
+    in_scope = samples["experiment"].eq(exp) & samples["aquarium_id"].notna()
+    in_dates = pd.Series([d is not None and start < d <= as_of for d in samples["collection_date"]],
+                         index=samples.index, dtype=bool)
+    s_all = samples[in_scope & in_dates].copy()
+    for c in ("volume_ml", "quantity"):
+        s_all[c] = pd.to_numeric(s_all[c], errors="coerce")
+    s = s_all[s_all["sample_type"].isin(["Water", "Sediment"])]
+    sw = s_all[s_all["sample_type"] == "Swatch"]
+    missing_vol = s[s["volume_ml"].isna()]
+    missing_qty = sw[sw["quantity"].isna()] if cfg["swatches"] else sw.iloc[0:0]
+
+    m = manual.copy()
+    if m.empty:
+        m = pd.DataFrame(columns=["aquarium_id", "parameter", "value", "d"])
+    else:
+        m["d"] = pd.to_datetime(m["sample_date"]).dt.date
+        m = m[pd.Series([start < d <= as_of for d in m["d"]], index=m.index, dtype=bool)]
+
+    ev = {}   # (aquarium, date) -> ml removed by samples / probes / extra removal, and ml added
+
+    def slot(aq, d):
+        return ev.setdefault((aq, d), {"samp": 0.0, "probe": 0.0, "extra": 0.0, "add": 0.0})
+    for _, r in s[s["sample_type"] == "Water"].dropna(subset=["volume_ml"]).iterrows():
+        slot(r["aquarium_id"], r["collection_date"])["samp"] += float(r["volume_ml"])
+    rec = m["parameter"].isin(RECORD_ONLY_PARAMS)
+    probe_dates = set(zip(m.loc[~rec, "aquarium_id"], m.loc[~rec, "d"]))   # dates with any probe reading
+    if cfg["probe"] == "unless_sampled":   # probe water is put back unless that aquarium was also sampled that date
+        probe_dates &= set(zip(s_all["aquarium_id"], s_all["collection_date"]))
+    for aq, d in probe_dates:
+        slot(aq, d)["probe"] = WB_PROBE_ML
+    lost_by, lost_type = {}, {}
+    type_of_param = {p: t for t, p in SWATCH_LOST_BY_TYPE.items()}
+    for aq, d, par, v in zip(m["aquarium_id"], m["d"], m["parameter"], m["value"]):
+        if pd.isna(v):
+            continue
+        if par == REPLENISH_PARAM:
+            slot(aq, d)["add"] += float(v)
+        elif par == EXTRA_WATER_PARAM:
+            slot(aq, d)["extra"] += float(v)
+        elif par == SWATCH_LOST_PARAM:
+            lost_by[aq] = lost_by.get(aq, 0.0) + float(v)
+        elif par in type_of_param:
+            k = (aq, type_of_param[par])
+            lost_type[k] = lost_type.get(k, 0.0) + float(v)
+    by_aq = {}
+    for (aq, d), e in ev.items():
+        by_aq.setdefault(aq, []).append((d, e))
+    sed = s[s["sample_type"] == "Sediment"].groupby("aquarium_id")["volume_ml"].sum()
+    n_no_vol = missing_vol.groupby("aquarium_id").size()
+    n_no_qty = missing_qty.groupby("aquarium_id").size()
+    sed0 = cfg["sediment_ml"]
+
+    rows, ledgers = [], {}
+    for aq in aquaria:
+        vol = orig = cfg["water_ml"]
+        t_samp = t_probe = t_extra = t_add = 0.0
+        ledger = []
+        for d, e in sorted(by_aq.get(aq, []), key=lambda x: x[0]):
+            rem = e["samp"] + e["probe"] + e["extra"]
+            if rem > 0:
+                if rem >= vol:
+                    vol = orig = 0.0
+                else:
+                    orig *= (vol - rem) / vol   # the removed water carries off its share of the original water
+                    vol -= rem
+            vol += e["add"]
+            t_samp += e["samp"]; t_probe += e["probe"]; t_extra += e["extra"]; t_add += e["add"]
+            ledger.append({"Date": d, "Samples removed (mL)": e["samp"], "Probe water removed (mL)": e["probe"],
+                           "Extra water removed (mL)": e["extra"], "Water added (mL)": e["add"],
+                           "Volume after (mL)": vol, "Original water left (mL)": orig,
+                           "Original water in tank (%)": 100 * orig / vol if vol > 0 else None})
+        ledgers[aq] = pd.DataFrame(ledger)
+        sed_ml = float(sed.get(aq, 0.0))
+        # Swatches: single-type aquaria subtract everything from their one type; Mixed aquaria track each type separately
+        # (taken = swatch samples with that part, lost = the per-type "lost" columns). Anything that cannot be tied to a
+        # type is reported as "unassigned".
+        contents, starts = mat_of(aq), cfg["swatches"] or {}
+        mix = (cfg.get("swatch_mixes") or {}).get(contents)
+        types = mix if mix else ([contents] if contents in starts else [])
+        sw_aq = sw[sw["aquarium_id"] == aq]
+        taken = float(sw_aq["quantity"].sum())
+        lost = float(lost_by.get(aq, 0.0)) + sum(v for (a2, _t), v in lost_type.items() if a2 == aq)
+        n0 = left = by_type = None
+        unassigned = 0.0
+        if types:
+            n0, left, attributed, parts = float(sum(starts[t] for t in types)), 0.0, 0.0, []
+            part_of = sw_aq["sample_part"].fillna("").astype(str).str.strip().str.upper()
+            for t in types:
+                taken_t = float(sw_aq.loc[part_of == t.upper(), "quantity"].sum()) if mix else taken
+                lost_t = lost_type.get((aq, t), 0.0) + (0.0 if mix else lost_by.get(aq, 0.0))
+                left_t = starts[t] - taken_t - lost_t
+                left += left_t
+                attributed += taken_t + lost_t
+                parts.append(f"{t} {left_t:g}")
+            by_type = " | ".join(parts)
+            unassigned = round(taken + lost - attributed, 6)
+        rows.append({
+            "Aquarium": aq, "Contents": mat_of(aq), "Treatment": treat_of(aq), "Replicate": rep_of(aq),
+            "Est. volume (mL)": vol, "Original water in tank (%)": 100 * orig / vol if vol > 0 else None,
+            "Original water left (mL)": orig,
+            "Sample water removed (mL)": t_samp, "Probe water removed (mL)": t_probe,
+            "Extra water removed (mL)": t_extra, "Water added (mL)": t_add,
+            "Sediment removed (mL)": sed_ml,
+            "Sediment left (%)": 100 * (1 - sed_ml / sed0) if sed0 else None,
+            "Est. microplastics removed (%)*": 100 * sed_ml / sed0 if sed0 else None,
+            "Est. microplastics left (%)*": 100 * (1 - sed_ml / sed0) if sed0 else None,
+            "Swatches removed": taken, "Swatches lost": lost, "Swatches left": left,
+            "Swatches left (%)": 100 * left / n0 if n0 else None, "Swatches left by type": by_type,
+            "Swatches unassigned": unassigned,
+            "Samples with no volume": int(n_no_vol.get(aq, 0)), "Samples with no swatch count": int(n_no_qty.get(aq, 0)),
+        })
+    # "At a glance" columns first, then the details behind them
+    order = ["Aquarium", "Contents", "Treatment", "Replicate"]
+    if cfg["microplastics"] and sed0:
+        order += ["Est. microplastics left (%)*"]
+    if cfg["swatches"]:
+        order += ["Swatches left", "Swatches left (%)", "Swatches left by type"]
+    order += ["Original water in tank (%)", "Est. volume (mL)"]
+    if sed0:
+        order += ["Sediment left (%)"]
+    order += ["Original water left (mL)", "Sample water removed (mL)", "Probe water removed (mL)", "Extra water removed (mL)",
+              "Water added (mL)", "Sediment removed (mL)"]
+    if cfg["microplastics"] and sed0:
+        order += ["Est. microplastics removed (%)*"]
+    if cfg["swatches"]:
+        order += ["Swatches removed", "Swatches lost", "Swatches unassigned"]
+    order += ["Samples with no volume"] + (["Samples with no swatch count"] if cfg["swatches"] else [])
+    return pd.DataFrame(rows)[order], ledgers, missing_vol, missing_qty
+
+
+def balance_tab(refs):
+    exp = st.radio("Experiment", list(WB_SETTINGS), horizontal=True, key="wb_exp")
+    cfg, start = WB_SETTINGS[exp], T0_DATES.get(exp)
+    if start is None:
+        st.error(f"No T0 date is set for {exp} (T0_DATES in app.py).")
+        return
+    st.subheader(f"Water, sediment and plastic balance: {exp}")
+    probe_txt = (f"{WB_PROBE_ML:g} mL for the probes is removed on every date an aquarium has data entered."
+                 if cfg["probe"] == "always" else
+                 f"The {WB_PROBE_ML:g} mL of probe water is put back, so it only counts on dates that aquarium also had a "
+                 "sample logged.")
+    st.caption(
+        f"Estimates since T0 ({start}); anything logged on {start} is ignored because it happened before the plastics went in. "
+        f"Start: {cfg['water_ml']:g} mL water per aquarium"
+        + (f" and about {cfg['sediment_ml']:g} mL sediment" if cfg["sediment_ml"] else "")
+        + ". Water removed = the Volume (mL) of each water sample + the probe water + any 'Extra water removed' entered on "
+          f"Enter data. {probe_txt} Water added (replenishment, entered on Enter data) counts as no original water.")
+    try:
+        samples, manual = load_samples(), load_manual("1900-01-01", "2999-12-31")
+    except Exception as e:
+        st.error(f"Could not load the data: {e}")
+        return
+    as_of = st.date_input("Balance as of", value=max(now_local_date(), start), min_value=start, key="wb_asof")
+    pool = sorted([a for a in ALL_IDS if device_of(a) in EXPERIMENTS[exp]], key=id_sort_key)
+    summary, ledgers, miss_vol, miss_qty = water_balance(exp, pool, samples, manual, start, as_of)
+
+    if cfg["microplastics"]:
+        st.info("*Estimated microplastics (%) is based on the share of the starting sediment taken out in samples. It assumes "
+                "most microplastics are mixed through the sediment, which has not been confirmed, and the starting sediment "
+                f"volume (19 x 19 cm x 1 cm, about {cfg['sediment_ml']:g} mL) is approximate. Treat it as a rough guide.")
+    else:
+        notes = []
+        if not cfg["sediment_ml"]:
+            notes.append("The starting sediment volume is not set for this experiment (WB_SETTINGS in app.py), so only the mL "
+                         "removed is shown.")
+        if cfg["swatches"]:
+            notes.append("Swatches left = starting number - swatches taken in samples (Swatches removed in sample_analytes.csv) "
+                         "- swatches lost (entered on Enter data). Mixed aquaria are tracked per type (CA / PP / PS): their "
+                         "swatch samples need a part, and lost swatches go in the per-type 'Lost' columns.")
+        if notes:
+            st.info(" ".join(notes))
+    n_miss = len(miss_vol) + len(miss_qty)
+    if n_miss:
+        st.warning(f"{n_miss} samples have no volume or swatch count saved, so they are not counted. Add Volume (mL) / "
+                   "Swatches removed columns to sample_analytes.csv, or enter them in the Sample list.")
+        if IS_EDITOR:
+            an = refs["analytes"]
+            key_of = lambda r: (r["experiment"], r["sample_type"], r["analyte"])
+            an_rows = {(r["Experiment"], r["Sample Type"], r["Analyte"]): r for _, r in an.iterrows()}
+            todo = {}
+            for _, r in miss_vol.iterrows():
+                v = analyte_volume(an_rows[key_of(r)]) if key_of(r) in an_rows else None
+                if v is not None:
+                    todo.setdefault(int(r["id"]), {})["volume_ml"] = v
+            for _, r in miss_qty.iterrows():
+                material = r["sample_part"] if isinstance(r["sample_part"], str) and r["sample_part"] else r["contents"]
+                q = analyte_quantity(an_rows[key_of(r)], material) if key_of(r) in an_rows else None
+                if q is not None:
+                    todo.setdefault(int(r["id"]), {})["quantity"] = q
+            if todo and st.button(f"Fill {len(todo)} samples' missing amounts from sample_analytes.csv"):
+                try:
+                    n = rpc("set_sample_amounts", {"p_rows": [{"id": i, **d} for i, d in todo.items()]})
+                    load_samples.clear()
+                    st.session_state["flash_smp"] = f"Filled amounts for {n} samples."
+                    st.rerun()
+                except RuntimeError as e:
+                    st.error(str(e))
+
+    if all(led.empty for led in ledgers.values()):
+        st.caption("Nothing has been removed or added since T0 yet, so every aquarium is still at its starting values.")
+    cfgcols = {}
+    for c in summary.columns:
+        if c.endswith("(mL)"):
+            cfgcols[c] = st.column_config.NumberColumn(c, format="%.0f")
+        elif "(%)" in c:
+            cfgcols[c] = st.column_config.NumberColumn(c, format="%.1f")
+        elif c.startswith("Swatches"):
+            cfgcols[c] = st.column_config.NumberColumn(c, format="%g")
+        elif c.startswith("Samples with"):
+            cfgcols[c] = st.column_config.NumberColumn(c, format="%d")
+    st.dataframe(summary, hide_index=True, use_container_width=True, column_config=cfgcols)
+    if "Swatches unassigned" in summary.columns and (summary["Swatches unassigned"].abs() > 1e-9).any():
+        bad = ", ".join(summary.loc[summary["Swatches unassigned"].abs() > 1e-9, "Aquarium"])
+        st.warning(f"Some swatches could not be tied to a type, so they are not subtracted from any: {bad}. For Mixed aquaria, "
+                   "log swatch samples with a part (PP / CA / PS) and enter lost swatches in the per-type 'Lost' columns.")
+    st.download_button("Download table (CSV)", summary.to_csv(index=False).encode(),
+                       f"{exp.lower()}_balance_{as_of}.csv", "text/csv")
+    with st.expander("Step-by-step water ledger for one aquarium"):
+        aq = st.selectbox("Aquarium", pool, format_func=aq_label, key="wb_aq")
+        led = ledgers[aq]
+        if led.empty:
+            st.caption("No removals or additions recorded for this aquarium yet.")
+        else:
+            st.dataframe(led, hide_index=True, use_container_width=True, column_config={
+                c: st.column_config.NumberColumn(c, format="%.1f" if "%" in c else "%.0f") for c in led.columns if c != "Date"})
+        st.caption("On each date, water removed (samples, probes, extra) comes off first, then water added.")
+
+
 def samples_tab():
     st.title("Physical samples")
     if st.session_state.get("flash_smp"):
@@ -1750,13 +2070,17 @@ def samples_tab():
         st.error(f"Could not load the sample reference files: {e}")
         return
     if IS_EDITOR:
-        t_log, t_list = st.tabs(["Log a collection", "Sample list"])
+        t_log, t_list, t_bal = st.tabs(["Log a collection", "Sample list", "Water, sediment & plastic"])
         with t_log:
             log_collection(refs)
         with t_list:
             sample_list(refs)
     else:
-        sample_list(refs)
+        t_list, t_bal = st.tabs(["Sample list", "Water, sediment & plastic"])
+        with t_list:
+            sample_list(refs)
+    with t_bal:
+        balance_tab(refs)
 
 
 # ----------------------------------------------------------------------------
