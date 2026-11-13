@@ -2005,6 +2005,34 @@ def water_balance(exp, aquaria, samples, manual, start, as_of):
     return pd.DataFrame(rows)[order], ledgers, missing_vol, missing_qty
 
 
+def uncounted_samples(exp, samples, start, as_of):
+    """Samples of this experiment that are NOT part of the balance numbers, with the reason. Helps spot samples that are
+    silently left out (an unexpected sample type, no volume saved, no aquarium, dated outside the range, ...)."""
+    s = samples[samples["experiment"].eq(exp)].copy()
+    track_swatches = bool(WB_SETTINGS[exp]["swatches"])
+
+    def why(r):
+        d = r["collection_date"]
+        if d is None or d <= start:
+            return "On or before the start date (ignored)"
+        if d > as_of:
+            return "After the 'Balance as of' date"
+        if not isinstance(r["aquarium_id"], str) or not r["aquarium_id"]:
+            return "No aquarium (input / external sample)"
+        t = r["sample_type"]
+        if t in ("Water", "Sediment"):
+            return "No volume saved" if pd.isna(r["volume_ml"]) else None
+        if t == "Swatch":
+            if not track_swatches:
+                return "Swatch samples are not tracked for this experiment"
+            return "No swatch count saved" if pd.isna(r["quantity"]) else None
+        return f"Sample type '{t}' is not Water, Sediment or Swatch, so it is not counted"
+    s["Why not counted"] = [why(r) for _, r in s.iterrows()]
+    out = s[s["Why not counted"].notna()]
+    return out[["sample_id", "collection_date", "aquarium_id", "sample_type", "analyte", "volume_ml", "quantity",
+                "Why not counted"]].sort_values(["Why not counted", "collection_date", "sample_id"])
+
+
 def balance_tab(refs):
     exp = st.radio("Experiment", list(WB_SETTINGS), horizontal=True, key="wb_exp")
     cfg, start = WB_SETTINGS[exp], T0_DATES.get(exp)
@@ -2093,6 +2121,14 @@ def balance_tab(refs):
                    "log swatch samples with a part (PP / CA / PS) and enter lost swatches in the per-type 'Lost' columns.")
     st.download_button("Download table (CSV)", summary.to_csv(index=False).encode(),
                        f"{exp.lower()}_balance_{as_of}.csv", "text/csv")
+    with st.expander("Samples not counted in these numbers (and why)"):
+        skipped = uncounted_samples(exp, samples, start, as_of)
+        if skipped.empty:
+            st.caption("Every sample of this experiment is counted.")
+        else:
+            st.caption("Check this list if an aquarium's numbers look too low. 'No volume saved' and a sample type other than "
+                       "Water / Sediment / Swatch are the usual causes. Fix them in the Sample list.")
+            st.dataframe(skipped, hide_index=True, use_container_width=True)
     with st.expander("Step-by-step water ledger for one aquarium"):
         aq = st.selectbox("Aquarium", pool, format_func=aq_label, key="wb_aq")
         led = ledgers[aq]
