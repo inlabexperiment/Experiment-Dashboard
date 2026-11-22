@@ -173,6 +173,8 @@ SETPOINT_PLAN = {
     "2027-10": ("18:30", "05:30", 16, 24),
 }
 CHILLER_LIMIT_MONTHS = {"2027-02", "2027-03"}   # months whose Ambient setpoint is the chillers' limit (footnote)
+WEEKEND_FILL = "rgba(255, 165, 0, 0.16)"   # amber band for Saturday + Sunday (lights-off shading is grey, so they stay distinct)
+WEEKEND_EDGE = "rgba(225, 120, 0, 0.75)"   # dotted line at the start (Sat 00:00) and end (Mon 00:00) of each weekend
 SHADE_MAX_DAYS = 92   # grey shading is only drawn for date ranges up to this long (one rectangle per night)
 
 NICE_BUCKETS = [60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400]
@@ -228,12 +230,12 @@ def read_metadata(path, mtime):  # mtime is only here so the cache refreshes whe
     missing = [c for c in need if c not in df.columns]
     if missing:
         raise ValueError(f"missing column(s): {', '.join(missing)}")
-    keep = need + [c for c in ("Replicate", "Total ID", "Experiment") if c in df.columns]
+    keep = need + [c for c in ("Replicate", "Total ID", "Experiment", "Simple Contents") if c in df.columns]
     df = df[keep].fillna("Unknown").apply(lambda s: s.str.strip())
     df["Aquaria ID"] = df["Aquaria ID"].str.upper()
     return {r["Aquaria ID"]: {"treatment": r["Device Treatment"], "material": r["Contents"],
                               "replicate": r.get("Replicate", ""), "total_id": r.get("Total ID", ""),
-                              "experiment": r.get("Experiment", "")}
+                              "experiment": r.get("Experiment", ""), "simple": r.get("Simple Contents", "")}
             for _, r in df.iterrows()}
 
 
@@ -261,6 +263,13 @@ def mat_of(aq):
     if aq == REPL_ID:
         return "—"
     return META.get(aq, {}).get("material", "Unknown")
+
+
+def simple_of(aq):
+    """Short contents name from the optional 'Simple Contents' column of metadata.csv (e.g. 'PS' for 'PS Bead'); falls back
+    to Contents. Used so that presets listing either the short or the long name pick up the right aquaria."""
+    v = META.get(aq, {}).get("simple", "")
+    return v if v and v != "Unknown" else mat_of(aq)
 
 
 def rep_of(aq):
@@ -522,6 +531,24 @@ def _hm(text):
     return pd.Timedelta(hours=int(h), minutes=int(m))
 
 
+def weekend_intervals(x0, x1):
+    """Each Saturday + Sunday block between x0 and x1 (naive local time) as (start, end, starts_here, ends_here), clipped to the
+    range. starts_here / ends_here say whether the real Sat 00:00 / Mon 00:00 edge lies inside the range (so a line is drawn)."""
+    out = []
+    start, end = pd.Timestamp(x0), pd.Timestamp(x1)
+    first = start.normalize()
+    day = first
+    while day < end:
+        wd = day.weekday()   # Monday = 0 ... Saturday = 5, Sunday = 6
+        if wd == 5 or (wd == 6 and day == first):   # a range that begins on a Sunday still shows that Sunday
+            a, b = day, day + pd.Timedelta(days=2 if wd == 5 else 1)
+            ca, cb = max(a, start), min(b, end)
+            if ca < cb:
+                out.append((ca, cb, wd == 5 and a >= start, b <= end))
+        day += pd.Timedelta(days=1)
+    return out
+
+
 def setpoint_steps(x0, x1, which):
     """Points for a step line of the planned temperature between x0 and x1 (naive local times).
     which = "Ambient" or "elevated". The value changes on the 1st of each month; months with no plan leave a gap."""
@@ -557,7 +584,7 @@ def lights_off_intervals(x0, x1):
 
 
 def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param, manual_df, avg_mode,
-                 manual_only=False, connect=False, show_setpoints=False, show_lights=False):
+                 manual_only=False, connect=False, show_setpoints=False, show_lights=False, show_weekends=False):
     fig = go.Figure()
     palette = palette_for(devices)
     sensor_devs = [d for d in devices if prefix == "temp" or d in CO2_DEVICES]
@@ -635,6 +662,20 @@ def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param
         if shapes:  # a dummy point so "Lights off (plan)" shows up in the legend
             fig.add_trace(go.Scatter(x=[None], y=[None], mode="markers", name="Lights off (plan)", hoverinfo="skip",
                                      marker=dict(symbol="square", size=12, color="rgba(128,128,128,0.35)")))
+
+    # --- optional weekend marking: amber band + dotted edges (overlays the grey lights-off shading without hiding it) ---
+    if show_weekends:
+        weekends = weekend_intervals(x_range[0], x_range[1])
+        for a, b, starts_here, ends_here in weekends:
+            shapes.append(dict(type="rect", xref="x", yref="paper", x0=a, x1=b, y0=0, y1=1,
+                               fillcolor=WEEKEND_FILL, line_width=0, layer="below"))
+            for edge, draw in ((a, starts_here), (b, ends_here)):
+                if draw:
+                    shapes.append(dict(type="line", xref="x", yref="paper", x0=edge, x1=edge, y0=0, y1=1,
+                                       line=dict(color=WEEKEND_EDGE, width=1, dash="dot"), layer="below"))
+        if weekends:  # legend entry
+            fig.add_trace(go.Scatter(x=[None], y=[None], mode="markers", name="Weekend (Sat-Sun)", hoverinfo="skip",
+                                     marker=dict(symbol="square", size=12, color="rgba(255, 165, 0, 0.45)")))
 
     layout = dict(
         title=dict(text=title, font=dict(size=16)),
@@ -740,11 +781,14 @@ def continuous_section():
     line_mode = c3.radio("Sensor lines", ["Each device", "Treatment average"], horizontal=True)
     avg_mode = line_mode == "Treatment average"
     # Optional extras from SETPOINT_PLAN (off by default).
-    o1, o2 = st.columns(2)
+    o1, o2, o3 = st.columns(3)
     show_sp = o1.checkbox("Show planned temperature setpoints", key="show_sp",
                           help="Dashed lines on the temperature plots: the target water temperature for each treatment, by month.")
     show_lights = o2.checkbox("Shade lights-off periods", key="show_lights",
                               help="Grey background on the sensor plots when the lights are planned to be off.")
+    show_weekends = o3.checkbox("Mark weekends", key="show_weekends",
+                                help="Orange band with dotted edges on the sensor plots for every Saturday and Sunday "
+                                     "(display time). Can be combined with the lights-off shading.")
     lights_ok = (end_d - start_d).days <= SHADE_MAX_DAYS
     # Footnote needed if setpoints are shown and the date range touches a month where Ambient is the chillers' limit.
     limit_note = show_sp and start_d <= end_d and any(
@@ -782,7 +826,8 @@ def continuous_section():
                 df, prefix, devs, [s_utc.tz_convert(DISPLAY_TZ).tz_localize(None), e_utc.tz_convert(DISPLAY_TZ).tz_localize(None)],
                 pd.Timedelta(seconds=max(15 * 60, 5 * bucket)), ytitle, title,
                 None if ov == "None" else ov, manual[prefix], avg_mode,
-                show_setpoints=show_sp, show_lights=show_lights and lights_ok)
+                show_setpoints=show_sp, show_lights=show_lights and lights_ok,
+                show_weekends=show_weekends)
             st.plotly_chart(fig, use_container_width=True)
             if prefix == "temp" and limit_note:
                 st.caption("* The Ambient setpoint of 3 C in Feb and Mar 2027 is as low as the chillers can go, "
@@ -1592,7 +1637,7 @@ def log_collection(refs):
         pool = sorted([a for a in ALL_IDS if device_of(a) in EXPERIMENTS[exp]], key=id_sort_key)
         if mode == "preset":
             wanted = {x.strip() for x in preset["Contents"].split(";") if x.strip()}
-            default = [a for a in pool if mat_of(a) in wanted]
+            default = [a for a in pool if mat_of(a) in wanted or simple_of(a) in wanted]   # either name style works
             label = "Aquaria (remove any that were not sampled)"
         else:
             default, label = [], "Aquaria sampled (type to search, e.g. 'PS' or '3B')"
