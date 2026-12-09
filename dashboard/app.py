@@ -4,11 +4,11 @@ Aquarium monitoring dashboard (Streamlit + Supabase)
 Pages (sidebar): Dashboard | Enter data | Manual data | Samples | Observations | Photos | Sensor exclusions
 
 Needs, next to this file (in the repo's dashboard/ folder):
-    metadata.csv           columns: Aquaria ID, Device Treatment, Contents, Replicate (Replicate is used by the Samples page);
+    metadata.csv           columns: Aquaria ID, Device Treatment, Contents, Replicate (Replicate is used by the Sample inventory page);
                            optional: Total ID, Experiment (without an Experiment column it is worked out from the device number)
-    sample_analytes.csv    analytes that can be collected, per experiment (Samples page)
-    sample_presets.csv     the "what was sampled" choices (Samples page)
-    storage_locations.csv  the storage location dropdown (Samples page)
+    sample_analytes.csv    analytes that can be collected, per experiment (Sample inventory page)
+    sample_presets.csv     the "what was sampled" choices (Sample inventory page)
+    storage_locations.csv  the storage location dropdown (Sample inventory page)
     photo_log.csv          written by photo_tools.py: original -> renamed photo names (Photos page)
 Secrets: SUPABASE_URL, SUPABASE_SERVICE_KEY, APP_PASSWORD (viewers), EDITOR_PASSWORD (data entry),
          DISPLAY_TZ, and optionally HIDE_FROM_ENTRY / MANUAL_PARAMS
@@ -84,9 +84,25 @@ SWATCH_DISCARD_PARAM = "Swatches discarded (count)"  # swatches thrown away on p
 # "Swatches lost (count)").
 SWATCH_TYPES = ["CA", "PP", "PS"]
 SWATCH_LOST_BY_TYPE = {t: f"Swatches lost: {t} (count)" for t in SWATCH_TYPES}
-RECORD_ONLY_PARAMS = [REPLENISH_PARAM, EXTRA_WATER_PARAM, SWATCH_LOST_PARAM, SWATCH_DISCARD_PARAM] + list(SWATCH_LOST_BY_TYPE.values())
+SEDIMENT_EXTRA_PARAM = "Extra sediment removed (mL)"   # sediment taken out that is not a logged sample
+# Sediment amount: how much sediment there was when sediment was taken out. Chosen from a menu on Enter data and stored as a
+# number (1 / 2 / 3) in the same `measurements` table. "Low" overrides the estimated sediment left on the Current balances page.
+SEDIMENT_AMOUNT_PARAM = "Sediment amount (1 low, 2 normal, 3 high)"
+SEDIMENT_LEVELS = {1: "Low / almost none", 2: "Normal", 3: "High / more than expected"}
+SEDIMENT_LEVEL_OF = {label: num for num, label in SEDIMENT_LEVELS.items()}
+RECORD_ONLY_PARAMS = ([REPLENISH_PARAM, EXTRA_WATER_PARAM, SWATCH_LOST_PARAM, SWATCH_DISCARD_PARAM]
+                      + list(SWATCH_LOST_BY_TYPE.values()) + [SEDIMENT_EXTRA_PARAM, SEDIMENT_AMOUNT_PARAM])
+
+# Enter data / Manual data have two views of the same table: probe measurements, or swatch / sediment / water info.
+# Water added / removed appears in both. Everything is still stored together in `measurements` (no database change).
+ENTRY_MODES = ["Probe measurements (and water in/out)", "Swatch / sediment / water info (swatches, sediment, water in/out)"]
+WATER_IO_PARAMS = [REPLENISH_PARAM, EXTRA_WATER_PARAM]
+INVENTORY_ONLY_PARAMS = ([SWATCH_LOST_PARAM, SWATCH_DISCARD_PARAM] + list(SWATCH_LOST_BY_TYPE.values())
+                         + [SEDIMENT_EXTRA_PARAM, SEDIMENT_AMOUNT_PARAM])
+INVENTORY_MODE_PARAMS = WATER_IO_PARAMS + INVENTORY_ONLY_PARAMS
 ENTRY_PARAMS = ([p for p in MANUAL_PARAMS if p not in HIDDEN_ENTRY]
-                + [p for p in RECORD_ONLY_PARAMS if p not in MANUAL_PARAMS and p not in HIDDEN_ENTRY])
+                + [p for p in WATER_IO_PARAMS if p not in MANUAL_PARAMS and p not in HIDDEN_ENTRY])   # probe view
+INVENTORY_ENTRY_PARAMS = [p for p in INVENTORY_MODE_PARAMS if p not in HIDDEN_ENTRY]                   # swatch / sediment / water view
 # Short column headers for the data-entry table (the grid can't wrap long headers). The full name is
 # shown when you hover the header, and the stored parameter names are unchanged. Edit freely.
 ENTRY_LABELS = {
@@ -95,6 +111,7 @@ ENTRY_LABELS = {
     "Temperature (C)": "Temp C", "pH": "pH", "Turbidity (NTU)": "Turbidity NTU",
     REPLENISH_PARAM: "Water added mL", EXTRA_WATER_PARAM: "Extra out mL", SWATCH_LOST_PARAM: "Swatches lost", SWATCH_DISCARD_PARAM: "Discarded",
     **{p: f"Lost {t}" for t, p in SWATCH_LOST_BY_TYPE.items()},
+    SEDIMENT_EXTRA_PARAM: "Sed. out mL", SEDIMENT_AMOUNT_PARAM: "Sediment amount",
 }
 
 # Observation sheets. The dropdown choices below are plain text in the database, so you can change them
@@ -711,7 +728,7 @@ if HAS_LOGIN:
     if st.sidebar.button("Log out", use_container_width=True):
         st.session_state.clear()
         st.rerun()
-PAGES = ["Dashboard"] + (["Enter data"] if IS_EDITOR else []) + ["Manual data", "Samples", "Observations", "Photos"] + (["Sensor exclusions"] if IS_EDITOR else [])
+PAGES = ["Dashboard"] + (["Enter data"] if IS_EDITOR else []) + ["Manual data", "Sample inventory", "Current balances", "Observations", "Photos"] + (["Sensor exclusions"] if IS_EDITOR else [])
 page = st.sidebar.radio("Go to", PAGES, key="page")
 st.sidebar.markdown("---")
 st.session_state.setdefault("start_date", now_local_date() - timedelta(days=29))
@@ -1175,6 +1192,9 @@ def entry_tab():
 
     c1, c2 = st.columns([1, 4])
     sample_date = c1.date_input("Date sampled", value=now_local_date(), key="entry_date")
+    entry_mode = c2.radio("What are you entering?", ENTRY_MODES, horizontal=True, key="entry_mode",
+                          help="Both views save to the same table. Saving one never deletes what was entered in the other.")
+    probe_mode = entry_mode == ENTRY_MODES[0]
 
     st.markdown("**1. Choose which aquaria were sampled** (you can add or remove individual rows in the table below)")
     b = st.columns([2, 2, 2, 1, 1])
@@ -1186,20 +1206,28 @@ def entry_tab():
     devs = m1.multiselect("Devices", DEVICES, key="entry_devices")
     poss = m2.multiselect("Positions", POSITIONS, key="entry_positions")
     extra = m3.multiselect("Extra individual aquaria", ALL_IDS, key="entry_extra")
-    repl = st.checkbox("Also enter replenishment water (probe readings of the water added to the aquaria; "
-                       "saved with this date, never plotted)", key="entry_repl")
+    repl = probe_mode and st.checkbox("Also enter replenishment water (probe readings of the water added to the aquaria; "
+                                      "saved with this date, never plotted)", key="entry_repl")
 
     try:
-        existing = load_sheet(str(sample_date))
+        existing_all = load_sheet(str(sample_date))
     except Exception as e:
         st.error(f"Could not load existing data: {e}")
         return
+    # Which parameters belong to the chosen view. Saving replaces ONLY these for the date; rows of the other view are sent back
+    # unchanged so they are never deleted. Hidden / older columns still appear when the date already holds values for them.
+    in_db = set(existing_all["parameter"])
+    if probe_mode:
+        cols = ENTRY_PARAMS + sorted(in_db - set(ENTRY_PARAMS) - set(INVENTORY_ONLY_PARAMS))
+    else:
+        cols = INVENTORY_ENTRY_PARAMS + sorted((in_db & set(INVENTORY_MODE_PARAMS)) - set(INVENTORY_ENTRY_PARAMS))
+    num_cols = [c for c in cols if c != SEDIMENT_AMOUNT_PARAM]   # the sediment amount column is a menu, not a number
+    existing = existing_all[existing_all["parameter"].isin(cols)]
+    other_rows = existing_all[~existing_all["parameter"].isin(cols)]
 
     chosen = {f"{d}{p}" for d in devs for p in poss} | set(extra) | ({REPL_ID} if repl else set())
     existing_ids = set(existing["aquarium_id"])
     ids = sorted(chosen | existing_ids, key=id_sort_key)
-    # Hidden columns still appear for dates that already hold values for them, so re-saving never deletes data
-    cols = ENTRY_PARAMS + sorted(set(existing["parameter"]) - set(ENTRY_PARAMS))
 
     base = pd.DataFrame({
         "aquarium_id": pd.Series(ids, dtype="object"),
@@ -1212,10 +1240,15 @@ def entry_tab():
     for aq, t in times.items():
         base.loc[base["aquarium_id"] == aq, "Time"] = str(t)[:5]
     for p in cols:
-        base[p] = np.nan
+        base[p] = None if p == SEDIMENT_AMOUNT_PARAM else np.nan
     for _, r in existing.iterrows():
-        base.loc[base["aquarium_id"] == r["aquarium_id"], r["parameter"]] = r["value"]
-    base[cols] = base[cols].astype("float64")
+        val = r["value"]
+        if r["parameter"] == SEDIMENT_AMOUNT_PARAM:   # stored as 1 / 2 / 3, shown as a menu choice
+            val = SEDIMENT_LEVELS.get(int(round(val))) if pd.notna(val) else None
+        base.loc[base["aquarium_id"] == r["aquarium_id"], r["parameter"]] = val
+    base[num_cols] = base[num_cols].astype("float64")
+    if SEDIMENT_AMOUNT_PARAM in cols:
+        base[SEDIMENT_AMOUNT_PARAM] = base[SEDIMENT_AMOUNT_PARAM].astype("object")
     # One free-text note per aquarium (stored on each of that aquarium's rows for the date)
     base["Notes"] = pd.Series([None] * len(ids), dtype="object")
     notes = existing.dropna(subset=["notes"])
@@ -1227,9 +1260,13 @@ def entry_tab():
     st.caption(f"Replenishment water: enter the volume added to each aquarium (mL) in the \"{ENTRY_LABELS[REPLENISH_PARAM]}\" "
                "column and the water source in Notes. It is recorded and listed on the Manual data page but not plotted. "
                "One volume per aquarium per date: if water was added more than once, enter the total and say so in Notes.")
+    if not probe_mode:
+        st.caption("Swatches lost / discarded, extra sediment removed and extra water removed are recorded here (not plotted). "
+                   "Sediment amount: only needed when there was Low or High sediment (blank is treated as Normal). It sets how "
+                   "much sediment the Current balances page assumes was there when sediment was taken out.")
     if existing_ids:
-        st.caption(f"{len(existing_ids)} aquaria already saved for {sample_date}. They are shown below; "
-                   "saving replaces everything for this date with what is in the table.")
+        st.caption(f"{len(existing_ids)} aquaria already saved for {sample_date} in this entry type. They are shown below; "
+                   "saving replaces this entry type for the date with what is in the table (the other type is left alone).")
     sig = hashlib.md5(("|".join(ids) + str(sample_date) + "|".join(cols)).encode()).hexdigest()[:10]
     # The editor key changes (fill_n) whenever Quick fill rebuilds the table, which resets the editor to the new values.
     ekey = f"sheet_{sig}_{st.session_state.get('save_n', 0)}_{st.session_state.get('fill_n', 0)}"
@@ -1239,7 +1276,7 @@ def entry_tab():
 
     # --- Quick fill: the same amount in one column (replenishment, extra water out, swatches lost) for every aquarium
     # with the chosen contents ---
-    fill_cols = [c for c in RECORD_ONLY_PARAMS if c in cols]
+    fill_cols = [c for c in RECORD_ONLY_PARAMS if c in cols and c != SEDIMENT_AMOUNT_PARAM]
     if fill_cols:
         with st.container(border=True):
             st.markdown("**Quick fill** (applies to the aquaria listed in the table below)")
@@ -1260,7 +1297,7 @@ def entry_tab():
                 keep = f3.checkbox("Don't overwrite values already entered", value=True, key="fill_keep")
                 if st.button("Fill", disabled=not pick):
                     cur = apply_editor_state(base, st.session_state.get(ekey))   # keep whatever was typed so far
-                    cur, n_filled = quick_fill_volume(cur, cols, pick, vol, keep, fcol)
+                    cur, n_filled = quick_fill_volume(cur, num_cols, pick, vol, keep, fcol)
                     st.session_state["entry_seed"] = {"sig": sig, "df": cur}
                     st.session_state["fill_n"] = st.session_state.get("fill_n", 0) + 1
                     st.session_state["fill_msg"] = (f"Filled {n_filled} aquarium{'s' if n_filled != 1 else ''} with {vol:g} in "
@@ -1279,7 +1316,13 @@ def entry_tab():
         "Time", max_chars=8, width="small",
         help="e.g. 13:45 or 1:45 PM. Times typed without AM/PM are read as 24-hour.")
     for p in cols:
-        cfg[p] = st.column_config.NumberColumn(ENTRY_LABELS.get(p, p), help=p, format="%g")
+        if p == SEDIMENT_AMOUNT_PARAM:
+            cfg[p] = st.column_config.SelectboxColumn(
+                ENTRY_LABELS.get(p, p), options=list(SEDIMENT_LEVELS.values()), width="medium",
+                help="How much sediment there was when sediment was taken out. Leave blank for Normal. Used on the Current "
+                     "balances page to estimate how much of the sediment (and microplastics) has been removed.")
+        else:
+            cfg[p] = st.column_config.NumberColumn(ENTRY_LABELS.get(p, p), help=p, format="%g")
     cfg["Notes"] = st.column_config.TextColumn(
         "Notes", max_chars=500, width="large",
         help="Optional comment about this aquarium on this date (e.g. the source of any replenishment water). "
@@ -1291,7 +1334,7 @@ def entry_tab():
 
     allow_empty = False
     if existing_ids:
-        allow_empty = st.checkbox("Allow saving an empty sheet (this DELETES everything for this date)")
+        allow_empty = st.checkbox("Allow saving an empty sheet (this DELETES everything of this entry type for this date)")
 
     if st.button("Save sheet", type="primary"):
         rows, errors, seen = [], [], set()
@@ -1312,7 +1355,10 @@ def entry_tab():
             n_before = len(rows)
             for p in cols:
                 if pd.notna(r[p]):
-                    rows.append({"aquarium_id": aq, "parameter": p, "value": float(r[p]),
+                    v = SEDIMENT_LEVEL_OF.get(r[p]) if p == SEDIMENT_AMOUNT_PARAM else float(r[p])
+                    if v is None:
+                        continue
+                    rows.append({"aquarium_id": aq, "parameter": p, "value": float(v),
                                  "sample_time": t, "notes": note})
             if note and len(rows) == n_before:
                 errors.append(f"Aquarium {aq} has a note but no values, so the note can't be saved "
@@ -1323,7 +1369,14 @@ def entry_tab():
             st.warning("There are no values to save.")
         else:
             try:
-                n = rpc("save_measurements", {"p_date": str(sample_date), "p_rows": rows})
+                # save_measurements replaces the whole date, so also send back the other entry type's rows unchanged
+                kept = [{"aquarium_id": r["aquarium_id"], "parameter": r["parameter"],
+                         "value": None if pd.isna(r["value"]) else float(r["value"]),
+                         "sample_time": None if pd.isna(r["sample_time"]) else str(r["sample_time"]),
+                         "notes": None if pd.isna(r["notes"]) or not str(r["notes"]).strip() else str(r["notes"])}
+                        for _, r in other_rows.iterrows()]
+                rpc("save_measurements", {"p_date": str(sample_date), "p_rows": rows + kept})
+                n = len(rows)
                 clear_manual_caches()
                 st.session_state["save_n"] = st.session_state.get("save_n", 0) + 1
                 st.session_state.pop("entry_seed", None)   # forget any Quick fill table; the saved data is reloaded
@@ -1354,6 +1407,17 @@ def manual_tab():
     if df.empty:
         st.info("No manual measurements in this date range (set the dates in the sidebar).")
         return
+    kinds = [ENTRY_MODES[0], "Swatch / sediment / water info", "Everything"]
+    kind = st.radio("Show", kinds, horizontal=True, key="manual_kind",
+                    help="Probe measurements include water added / removed. Swatch / sediment / water info has swatches lost "
+                         "or discarded, sediment removed and sediment amount, and water added / removed.")
+    if kind == kinds[0]:
+        df = df[~df["parameter"].isin(INVENTORY_ONLY_PARAMS)]
+    elif kind == kinds[1]:
+        df = df[df["parameter"].isin(INVENTORY_MODE_PARAMS)]
+    if df.empty:
+        st.info("Nothing of that type in this date range.")
+        return
     if (df["aquarium_id"] == REPL_ID).any():
         which = st.radio("Show", ["Everything", "Aquaria only", "Replenishment water only"], horizontal=True,
                          key="manual_which")
@@ -1373,8 +1437,24 @@ def manual_tab():
     view = df[df["parameter"].isin(params)].copy()
     view["sample_date"] = view["sample_date"].dt.date
     view = view[["id", "sample_date", "sample_time", "aquarium_id", "experiment", "treatment", "material", "parameter", "value", "notes"]]
-    st.dataframe(view, use_container_width=True, hide_index=True)
-    st.download_button("Download table (CSV)", view.to_csv(index=False).encode(), "manual_measurements.csv", "text/csv")
+    # Sediment amount is stored as 1 / 2 / 3: add its wording and a flag column (these also go into the download)
+    is_sed = view["parameter"] == SEDIMENT_AMOUNT_PARAM
+    if is_sed.any():
+        view.insert(view.columns.get_loc("value") + 1, "value_label",
+                    [SEDIMENT_LEVELS.get(int(round(v)), "") if flag and pd.notna(v) else "" for flag, v in zip(is_sed, view["value"])])
+        view["flag"] = ["LOW SEDIMENT" if flag and v == 1 else ("HIGH SEDIMENT" if flag and v == 3 else "")
+                        for flag, v in zip(is_sed, view["value"])]
+    shown = view
+    if "flag" in view.columns:   # red rows = low sediment, amber = high (display only; the CSV has the flag column)
+        try:
+            shown = view.style.apply(
+                lambda r: ["background-color: rgba(255, 0, 0, 0.25)" if r["flag"] == "LOW SEDIMENT"
+                           else ("background-color: rgba(255, 165, 0, 0.25)" if r["flag"] else "")] * len(r), axis=1)
+        except Exception:
+            shown = view
+    st.dataframe(shown, use_container_width=True, hide_index=True)
+    st.download_button("Download table (CSV)", view.to_csv(index=False).encode(),
+                       "manual_" + {kinds[0]: "probe", kinds[1]: "swatch_sediment_water", kinds[2]: "all"}[kind] + ".csv", "text/csv")
 
     if IS_EDITOR:
         st.markdown("### Delete a single value")
@@ -1407,10 +1487,11 @@ SAMPLE_COLS = ["id", "sample_id", "collection_date", "timepoint", "experiment", 
                "storage_detail", "date_processed", "processed_by", "notes"]
 EDIT_COLS = ["storage_location", "storage_detail", "date_processed", "processed_by", "notes", "volume_ml", "quantity"]
 
-# --- Water, sediment and plastic balance (Samples page > "Water, sediment & plastic" tab). EDIT THESE per experiment. ---
+# --- Water, sediment and plastic balance (Current balances page). EDIT THESE per experiment. ---
 # Everything logged on an experiment's T0 date (samples, probe data, replenishment) is ignored: it happened before the
 # plastics went in, at the starting volume. Each aquarium starts at water_ml.
-#   sediment_ml   starting sediment per aquarium in mL (None = unknown: only the mL removed is shown)
+#   sediment_ml   the original / target sediment per aquarium in mL, for reference only (None = sediment is not tracked).
+#                 How much sediment is PRESENT is estimated from the Low / Normal / High reports: see SEDIMENT_ML_BY_LEVEL.
 #   probe         "always"        = WB_PROBE_ML is removed on every date the aquarium has data entered (not returned)
 #                 "unless_sampled" = the probe water is put back, so it only counts on dates that aquarium also had a
 #                                    sample logged
@@ -1420,10 +1501,17 @@ EDIT_COLS = ["storage_location", "storage_detail", "date_processed", "processed_
 #                 CA, PP and PS, each tracked separately (swatch samples of a Mixed aquarium need a part: PP / CA / PS)
 # Macroplastics started at about 3000 mL and was topped up toward 4000 mL later: enter that top-up as the
 # "Replenishment volume (mL)" on the Enter data page (it counts as added water and dilutes the original water).
+# Estimated sediment PRESENT (mL) in an aquarium when a sampling takes sediment out, by the reported amount on Enter data:
+# (low estimate, best estimate, high estimate). Nothing reported counts as Normal (assumed). Each sampling removes
+# (sediment taken + extra sediment) / (sediment present) of the microplastics, assuming they are mixed through the sediment.
+# The low / high estimates give the range shown on the Current balances page. Edit these as you learn more.
+SEDIMENT_ML_BY_LEVEL = {1: (50.0, 75.0, 100.0),      # Low / almost none: about 100 mL or less
+                        2: (200.0, 250.0, 300.0),    # Normal: roughly 200-300 mL
+                        3: (300.0, 330.0, 361.0)}    # High / more than expected: close to the original 361 mL
 WB_PROBE_ML = 40.0
 WB_SETTINGS = {
-    "Microplastics": dict(water_ml=4000.0, sediment_ml=361.0, probe="always", microplastics=True, swatches=None,
-                          swatch_mixes={}),
+    "Microplastics": dict(water_ml=4000.0, sediment_ml=361.0, probe="always", microplastics=True,
+                          swatches=None, swatch_mixes={}),
     "Macroplastics": dict(water_ml=3000.0, sediment_ml=361.0, probe="unless_sampled", microplastics=False,
                           swatches={"CA": 32, "PP": 28, "PS": 28, "Wood": 28}, swatch_mixes={"Mixed": ["CA", "PP", "PS"]}),
 }
@@ -1948,6 +2036,8 @@ def water_balance(exp, aquaria, samples, manual, start, as_of):
     for aq, d in probe_dates:
         slot(aq, d)["probe"] = WB_PROBE_ML
     lost_by, lost_type, disc_by = {}, {}, {}
+    sed_extra = {}                  # total extra sediment taken out, per aquarium
+    sed_ev, sed_reports = {}, {}    # sediment taken out by date; sediment-amount reports (date, 1/2/3)
     type_of_param = {p: t for t, p in SWATCH_LOST_BY_TYPE.items()}
     for aq, d, par, v in zip(m["aquarium_id"], m["d"], m["parameter"], m["value"]):
         if pd.isna(v):
@@ -1963,13 +2053,20 @@ def water_balance(exp, aquaria, samples, manual, start, as_of):
         elif par in type_of_param:
             k = (aq, type_of_param[par])
             lost_type[k] = lost_type.get(k, 0.0) + float(v)
+        elif par == SEDIMENT_EXTRA_PARAM:
+            sed_extra[aq] = sed_extra.get(aq, 0.0) + float(v)
+            sed_ev.setdefault(aq, {})[d] = sed_ev.get(aq, {}).get(d, 0.0) + float(v)
+        elif par == SEDIMENT_AMOUNT_PARAM:
+            sed_reports.setdefault(aq, []).append((d, int(round(float(v)))))
     by_aq = {}
     for (aq, d), e in ev.items():
         by_aq.setdefault(aq, []).append((d, e))
-    sed = s[s["sample_type"] == "Sediment"].groupby("aquarium_id")["volume_ml"].sum()
+    for _, r in s[s["sample_type"] == "Sediment"].dropna(subset=["volume_ml"]).iterrows():
+        e = sed_ev.setdefault(r["aquarium_id"], {})
+        e[r["collection_date"]] = e.get(r["collection_date"], 0.0) + float(r["volume_ml"])
     n_no_vol = missing_vol.groupby("aquarium_id").size()
     n_no_qty = missing_qty.groupby("aquarium_id").size()
-    sed0 = cfg["sediment_ml"]
+    sed_on = cfg["sediment_ml"] is not None
 
     rows, ledgers = [], {}
     for aq in aquaria:
@@ -1991,7 +2088,31 @@ def water_balance(exp, aquaria, samples, manual, start, as_of):
                            "Volume after (mL)": vol, "Original water left (mL)": orig,
                            "Original water in tank (%)": 100 * orig / vol if vol > 0 else None})
         ledgers[aq] = pd.DataFrame(ledger)
-        sed_ml = float(sed.get(aq, 0.0))
+        # Sediment: each sampling takes a share of the sediment that was PRESENT at that time, estimated from the reported amount
+        # (nothing reported = Normal, assumed). The shares multiply (like the water dilution); using the low / best / high
+        # estimate of the volume present gives a range. The sediment amount at a sampling date is the latest report on or
+        # before that date.
+        removals = sorted(sed_ev.get(aq, {}).items())
+        reports = sorted(sed_reports.get(aq, []))
+        sed_ml = float(sum(ml for _d, ml in removals))   # sample sediment + extra sediment taken out
+        left_min = left_best = left_max = 1.0
+        over = []   # samplings that took as much sediment as the estimate says was present (something may be off)
+        for d_rm, ml in removals:
+            lv = 2
+            for d_rep, lv_rep in reports:
+                if d_rep <= d_rm:
+                    lv = lv_rep
+            est = SEDIMENT_ML_BY_LEVEL.get(lv, SEDIMENT_ML_BY_LEVEL[2])
+            if ml >= est[1]:
+                over.append(f"{d_rm:%m/%d}: {ml:g} mL taken vs about {est[1]:g} mL present ({SEDIMENT_LEVELS.get(lv, '?').split(' /')[0]})")
+            left_min *= 1 - min(1.0, ml / est[0])
+            left_best *= 1 - min(1.0, ml / est[1])
+            left_max *= 1 - min(1.0, ml / est[2])
+        cur = reports[-1] if reports else None   # latest report
+        cur_lv = cur[1] if cur else 2
+        est_now = SEDIMENT_ML_BY_LEVEL.get(cur_lv, SEDIMENT_ML_BY_LEVEL[2])
+        status = f"{SEDIMENT_LEVELS.get(cur_lv, 'Unknown')} ({cur[0]:%m/%d})" if cur else "Normal (assumed)"
+        flag = "LOW" if cur_lv == 1 else ("HIGH" if cur_lv == 3 else "")
         # Swatches: single-type aquaria subtract everything from their one type; Mixed aquaria track each type separately
         # (taken = swatch samples with that part, lost = the per-type "lost" columns). Anything that cannot be tied to a
         # type is reported as "unassigned".
@@ -2022,10 +2143,12 @@ def water_balance(exp, aquaria, samples, manual, start, as_of):
             "Original water left (mL)": orig,
             "Sample water removed (mL)": t_samp, "Probe water removed (mL)": t_probe,
             "Extra water removed (mL)": t_extra, "Water added (mL)": t_add,
-            "Sediment removed (mL)": sed_ml,
-            "Sediment left (%)": 100 * (1 - sed_ml / sed0) if sed0 else None,
-            "Est. microplastics removed (%)*": 100 * sed_ml / sed0 if sed0 else None,
-            "Est. microplastics left (%)*": 100 * (1 - sed_ml / sed0) if sed0 else None,
+            "Sediment removed (mL)": sed_ml, "Extra sediment removed (mL)": float(sed_extra.get(aq, 0.0)),
+            "Est. sediment present (mL)": est_now[1], "Sediment present range (mL)": f"{est_now[0]:g}-{est_now[2]:g}",
+            "Sediment status": status, "Sediment flag": flag, "Sediment check": "; ".join(over),
+            "Est. microplastics left (%)*": 100 * left_best, "Microplastics left range (%)": f"{100 * left_min:.0f}-{100 * left_max:.0f}",
+            "Est. microplastics removed (%)*": 100 * (1 - left_best),
+            "Microplastics left, low (%)": 100 * left_min, "Microplastics left, high (%)": 100 * left_max,
             "Swatches removed": taken, "Swatches lost": lost, "Swatches discarded": disc, "Swatches left": left,
             "Swatches left (%)": 100 * left / n0 if n0 else None, "Swatches left by type": by_type,
             "Swatches unassigned": unassigned,
@@ -2033,20 +2156,22 @@ def water_balance(exp, aquaria, samples, manual, start, as_of):
         })
     # "At a glance" columns first, then the details behind them
     order = ["Aquarium", "Contents", "Treatment", "Replicate"]
-    if cfg["microplastics"] and sed0:
-        order += ["Est. microplastics left (%)*"]
+    if cfg["microplastics"] and sed_on:
+        order += ["Est. microplastics left (%)*", "Microplastics left range (%)"]
     if cfg["swatches"]:
         order += ["Swatches left", "Swatches left (%)", "Swatches left by type"]
     order += ["Original water in tank (%)", "Est. volume (mL)"]
-    if sed0:
-        order += ["Sediment left (%)"]
+    if sed_on:
+        order += ["Est. sediment present (mL)", "Sediment present range (mL)", "Sediment status"]
     order += ["Original water left (mL)", "Sample water removed (mL)", "Probe water removed (mL)", "Extra water removed (mL)",
-              "Water added (mL)", "Sediment removed (mL)"]
-    if cfg["microplastics"] and sed0:
-        order += ["Est. microplastics removed (%)*"]
+              "Water added (mL)", "Sediment removed (mL)", "Extra sediment removed (mL)"]
+    if cfg["microplastics"] and sed_on:
+        order += ["Est. microplastics removed (%)*", "Microplastics left, low (%)", "Microplastics left, high (%)"]
     if cfg["swatches"]:
         order += ["Swatches removed", "Swatches lost", "Swatches discarded", "Swatches unassigned"]
     order += ["Samples with no volume"] + (["Samples with no swatch count"] if cfg["swatches"] else [])
+    if sed_on:
+        order += ["Sediment flag", "Sediment check"]   # LOW / HIGH, so it is also in the CSV download
     return pd.DataFrame(rows)[order], ledgers, missing_vol, missing_qty
 
 
@@ -2105,9 +2230,10 @@ def balance_tab(refs):
     summary, ledgers, miss_vol, miss_qty = water_balance(exp, pool, samples, manual, start, as_of)
 
     if cfg["microplastics"]:
-        st.info("*Estimated microplastics (%) is based on the share of the starting sediment taken out in samples. It assumes "
-                "most microplastics are mixed through the sediment, which has not been confirmed, and the starting sediment "
-                f"volume (19 x 19 cm x 1 cm, about {cfg['sediment_ml']:g} mL) is approximate. Treat it as a rough guide.")
+        st.info("*Estimated microplastics left multiplies the share removed at each sampling: the sediment taken (samples + extra) "
+                "divided by the sediment estimated to be present at that time. It assumes most microplastics are mixed through "
+                "the sediment, which has not been confirmed, and that each sampling takes a representative share. The range uses "
+                "the low and high sediment estimates. Treat it as a rough guide.")
     else:
         notes = []
         if not cfg["sediment_ml"]:
@@ -2120,6 +2246,12 @@ def balance_tab(refs):
                          "go in the per-type 'Lost' columns.")
         if notes:
             st.info(" ".join(notes))
+    if cfg["sediment_ml"]:
+        lv = SEDIMENT_ML_BY_LEVEL
+        st.caption(f"Sediment present is estimated from the Low / Normal / High reports on Enter data: Low about {lv[1][0]:g}-{lv[1][2]:g} mL, "
+                   f"Normal about {lv[2][0]:g}-{lv[2][2]:g} mL, High about {lv[3][0]:g}-{lv[3][2]:g} mL. Aquaria with nothing reported "
+                   "are assumed Normal. A report applies from its date until a later one. Change the numbers in "
+                   "SEDIMENT_ML_BY_LEVEL (app.py).")
     n_miss = len(miss_vol) + len(miss_qty)
     if n_miss:
         st.warning(f"{n_miss} samples have no volume or swatch count saved, so they are not counted. Add Volume (mL) / "
@@ -2150,7 +2282,10 @@ def balance_tab(refs):
     if all(led.empty for led in ledgers.values()):
         st.caption("Nothing has been removed or added since T0 yet, so every aquarium is still at its starting values.")
     cfgcols = {}
+    text_cols = {"Swatches left by type", "Sediment present range (mL)", "Microplastics left range (%)", "Sediment status", "Sediment flag", "Sediment check"}
     for c in summary.columns:
+        if c in text_cols:
+            continue
         if c.endswith("(mL)"):
             cfgcols[c] = st.column_config.NumberColumn(c, format="%.0f")
         elif "(%)" in c:
@@ -2159,7 +2294,27 @@ def balance_tab(refs):
             cfgcols[c] = st.column_config.NumberColumn(c, format="%g")
         elif c.startswith("Samples with"):
             cfgcols[c] = st.column_config.NumberColumn(c, format="%d")
-    st.dataframe(summary, hide_index=True, use_container_width=True, column_config=cfgcols)
+    if "Sediment check" in summary.columns and summary["Sediment check"].ne("").any():
+        bad = summary[summary["Sediment check"].ne("")]
+        st.warning("Check these sediment samplings: the amount taken was as large as the sediment estimated to be present, so the "
+                   "share removed is capped at 100% and the microplastics left shows as 0 or very low. The sediment amount report "
+                   "for that date, the volume recorded, or the estimate for that level (SEDIMENT_ML_BY_LEVEL) may be off. "
+                   + " ".join(f"{r['Aquarium']} ({r['Sediment check']})." for _, r in bad.iterrows()))
+    shown = summary
+    flagged = "Sediment flag" in summary.columns and summary["Sediment flag"].ne("").any()
+    if flagged:   # red = sediment reported LOW (estimate overridden), amber = reported HIGH
+        hot = {"Aquarium", "Est. sediment present (mL)", "Sediment present range (mL)", "Sediment status", "Sediment flag",
+               "Est. microplastics left (%)*", "Microplastics left range (%)", "Est. microplastics removed (%)*"}
+        colour = {"LOW": "background-color: rgba(255, 0, 0, 0.28)", "HIGH": "background-color: rgba(255, 165, 0, 0.28)"}
+        try:
+            shown = summary.style.apply(lambda row: [colour.get(row["Sediment flag"], "") if c in hot else "" for c in row.index],
+                                        axis=1)
+        except Exception:
+            shown = summary
+    st.dataframe(shown, hide_index=True, use_container_width=True, column_config=cfgcols)
+    if flagged:
+        st.caption("Red = sediment reported LOW / almost none. Amber = reported HIGH / more than expected. Aquaria with no report "
+                   "are assumed Normal. The status and a LOW / HIGH flag are also in the CSV download.")
     if "Swatches unassigned" in summary.columns and (summary["Swatches unassigned"].abs() > 1e-9).any():
         bad = ", ".join(summary.loc[summary["Swatches unassigned"].abs() > 1e-9, "Aquarium"])
         st.warning(f"Some swatches could not be tied to a type, so they are not subtracted from any: {bad}. For Mixed aquaria, "
@@ -2186,7 +2341,7 @@ def balance_tab(refs):
 
 
 def samples_tab():
-    st.title("Physical samples")
+    st.title("Sample inventory")
     if st.session_state.get("flash_smp"):
         st.success(st.session_state.pop("flash_smp"))
     if st.session_state.get("flash_smp_warn"):
@@ -2197,17 +2352,44 @@ def samples_tab():
         st.error(f"Could not load the sample reference files: {e}")
         return
     if IS_EDITOR:
-        t_log, t_list, t_bal = st.tabs(["Log a collection", "Sample list", "Water, sediment & plastic"])
+        t_log, t_list = st.tabs(["Log a collection", "Sample list"])
         with t_log:
             log_collection(refs)
         with t_list:
             sample_list(refs)
     else:
-        t_list, t_bal = st.tabs(["Sample list", "Water, sediment & plastic"])
-        with t_list:
-            sample_list(refs)
-    with t_bal:
-        balance_tab(refs)
+        sample_list(refs)
+
+
+# ----------------------------------------------------------------------------
+# Page: Current balances (water, sediment and plastic left in each aquarium; visible to viewers too)
+# ----------------------------------------------------------------------------
+def balances_page():
+    st.title("Current balances")
+    if st.session_state.get("flash_smp"):
+        st.success(st.session_state.pop("flash_smp"))
+    with st.expander("About the sediment estimates", expanded=True):
+        st.markdown(
+            "**About the sediment estimates.** A target 1 cm layer of sediment (about 361 mL) was added across the bottom of each "
+            "aquarium at the start of the experiment. During sediment sampling, techs have observed that the amount of sediment "
+            "varies between aquaria, from low (about 100 mL or less) to average (roughly 200-300 mL), with a few close to the "
+            "original amount. This is suspected to come from differences in grain size (whether sediment stays suspended or "
+            "settles into the bottom layer) and in the percentage of organic matter, some of which may have broken down since the "
+            "start. Sediment also sits deeper along the edges than in the middle, so it is easy to sample from the corners.")
+        st.markdown(
+            "**Why this matters for the microplastics estimate.** If the microplastics are mixed through the sediment, a sample of "
+            "a given volume removes a bigger share of them from an aquarium with little sediment than from one with a lot. For "
+            "that reason, this page does not compare against the original 361 mL. Instead it estimates the share removed at each "
+            "sampling from how much sediment was reported at that time (Low / Normal / High, with nothing reported counted as "
+            "Normal), multiplies those shares together, and shows a range based on the low and high ends of each level. Because "
+            "the amount of sediment is estimated, the real distribution of microplastics has not been confirmed, and the edges "
+            "may not represent the whole tank, \"microplastics left\" is a rough guide, not a measurement.")
+    try:
+        refs = load_sample_refs()
+    except Exception as e:
+        st.error(f"Could not load the sample reference files: {e}")
+        return
+    balance_tab(refs)
 
 
 # ----------------------------------------------------------------------------
@@ -2952,5 +3134,5 @@ def photos_tab():
 # ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
-{"Dashboard": dashboard_tab, "Enter data": entry_tab, "Manual data": manual_tab, "Samples": samples_tab,
+{"Dashboard": dashboard_tab, "Enter data": entry_tab, "Manual data": manual_tab, "Sample inventory": samples_tab, "Current balances": balances_page,
  "Observations": observations_tab, "Photos": photos_tab, "Sensor exclusions": exclusions_tab}[page]()
