@@ -1,0 +1,45 @@
+Experiment,Analyte,Code,Sample Type,Sample Treatment,Storage Requirement,Volume (mL),Swatches removed,Swatches removed (CA)
+Macroplastics,DOC/TN,DOCTN,Water,Filtered (0.45 um),Freeze -80,40,,
+Macroplastics,EEM,EEM,Water,Filtered (0.45 um),Freeze -80,25,,
+Macroplastics,AMM,AMM,Water,Filtered (0.45 um),Freeze,10,,
+Macroplastics,PHOS,PHOS,Water,Filtered (0.45 um),Freeze,10,,
+Macroplastics,NIT,NIT,Water,Filtered (0.45 um),Freeze,10,,
+Macroplastics,TDP,TDP,Water,Filtered (0.45 um),Freeze -80,25,,
+Macroplastics,Acute Tox UF,ATUF,Water,,Refrigerate,20,,
+Macroplastics,Acute Tox F,ATF,Water,Filtered (0.45 um),Refrigerate,20,,
+Macroplastics,GCMS,GCMS,Water,,Refrigerate,100,,
+Macroplastics,Metals,METL,Water,Filtered (0.2 um) and acidified (1% HNO3),Refrigerate,10,,
+Macroplastics,Water MP,WMP,Water,,Add IPA or Refrigerate,100,,
+Macroplastics,16S,16S,Swatch,,Freeze -80,,1,1
+Macroplastics,Chronic Tox,CTOX,Swatch,,Refrigerate,,1,1
+Macroplastics,AR,AR,Swatch,,Refrigerate,,0.3,0.5
+Macroplastics,Chlorophyll,CHLR,Swatch,,Freeze -80,,0.5,1
+Macroplastics,Settling Velocity,SETL,Swatch,,Process same day,,0.3,1
+Macroplastics,Tensile,TENS,Swatch,,Refrigerate until dried,,1,1
+Macroplastics,SEM,SEM,Swatch,,Refrigerate,,0.25,0.25
+Macroplastics,FTIR/TGA/DSC,FTIR,Swatch,,Refrigerate,,0.25,0.25
+Macroplastics,Process,PROC,Sediment,,Process immediately,20,,
+Macroplastics,Process,PROC,Swatch,,Process immediately,,0.5,1
+Macroplastics,Sediment MP,SMP,Sediment,,Refrigerate until dried,14,,
+Macroplastics,16S,16S,Sediment,,Freeze -80,2,,
+Macroplastics,Chronic Tox,CTOX,Sediment,,Refrigerate,2,,
+Macroplastics,Chlorophyll,CHLR,Sediment,,Freeze -80,2,,
+Macroplastics,AR,AR,Sediment,,Refrigerate,1,,
+Microplastics,DOC/TN,DOCTN,Water,Filtered (0.45 um),Freeze -80,40,,
+Microplastics,EEM,EEM,Water,Filtered (0.45 um),Freeze -80,25,,
+Microplastics,AMM,AMM,Water,Filtered (0.45 um),Freeze,10,,
+Microplastics,PHOS,PHOS,Water,Filtered (0.45 um),Freeze,10,,
+Microplastics,NIT,NIT,Water,Filtered (0.45 um),Freeze,10,,
+Microplastics,TDP,TDP,Water,Filtered (0.45 um),Freeze -80,25,,
+Microplastics,Acute Tox UF,ATUF,Water,,Refrigerate,20,,
+Microplastics,Acute Tox F,ATF,Water,Filtered (0.45 um),Refrigerate,20,,
+Microplastics,GCMS,GCMS,Water,,Refrigerate,100,,
+Microplastics,Metals,METL,Water,Filtered (0.2 um) and acidified (1% HNO3),Refrigerate,10,,
+Microplastics,Water MP,WMP,Water,,Add IPA or Refrigerate,100,,
+Microplastics,Process,PROC,Sediment,,Process immediately,20,,
+Microplastics,Sediment MP,SMP,Sediment,,Refrigerate until dried,14,,
+Microplastics,16S,16S,Sediment,,Freeze -80,2,,
+Microplastics,Chronic Tox,CTOX,Sediment,,Refrigerate,2,,
+Microplastics,AR,AR,Sediment,,Refrigerate,1,,
+Microplastics,Metals,METL,Sediment,,Freeze or extract same day,1,,
+Microplastics,Chlorophyll,CHLR,Sediment,,Freeze -80,2,,
