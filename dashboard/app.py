@@ -1481,8 +1481,12 @@ EXP_CODES = {"Macroplastics": "MAC", "Microplastics": "MIC"}
 TREATMENT_CODES = {"Ambient": "AMBI", "High Temperature": "TEMP", "CO2 + High Temperature": "TCO2"}
 TYPE_LETTERS = {"Water": "W", "Sediment": "S", "Swatch": "P"}
 # Samples that do not come from an aquarium: source -> (sample type, text used in the sample ID)
+# Samples that do not come from an aquarium: source name -> (sample type, code used in the sample ID). These are the choices in the
+# "Source" menu when a preset with Mode "external" is selected on Log a collection. Blanks (sampler and deposition) are for
+# checking contamination of the water microplastics samples; they are not tied to any aquarium, so they never affect the balances.
 EXTERNAL_SOURCES = {"Input water": ("Water", "InputWater"), "Input sediment": ("Sediment", "InputSediment"),
-                    "Replenishment water": ("Water", "ReplenishWater")}
+                    "Replenishment water": ("Water", "ReplenishWater"),
+                    "Sampler blank": ("Water", "SamplerBlank"), "Deposition blank": ("Water", "DepositionBlank")}
 SAMPLE_COLS = ["id", "sample_id", "collection_date", "timepoint", "experiment", "aquarium_id", "treatment", "contents",
                "sample_part", "replicate", "sample_type", "analyte", "volume_ml", "quantity", "processing", "storage_requirement", "storage_location",
                "storage_detail", "date_processed", "processed_by", "notes"]
