@@ -1449,7 +1449,8 @@ def manual_tab():
         try:
             shown = view.style.apply(
                 lambda r: ["background-color: rgba(255, 0, 0, 0.25)" if r["flag"] == "LOW SEDIMENT"
-                           else ("background-color: rgba(255, 165, 0, 0.25)" if r["flag"] else "")] * len(r), axis=1)
+                           else ("background-color: rgba(255, 165, 0, 0.25)" if r["flag"] else "")] * len(r), axis=1
+            ).format({"value": "{:g}"}, na_rep="")
         except Exception:
             shown = view
     st.dataframe(shown, use_container_width=True, hide_index=True)
@@ -2281,19 +2282,19 @@ def balance_tab(refs):
 
     if all(led.empty for led in ledgers.values()):
         st.caption("Nothing has been removed or added since T0 yet, so every aquarium is still at its starting values.")
-    cfgcols = {}
+    cfgcols, numfmt = {}, {}   # numfmt: the same number formats for the highlighted (styled) table, which ignores column_config
     text_cols = {"Swatches left by type", "Sediment present range (mL)", "Microplastics left range (%)", "Sediment status", "Sediment flag", "Sediment check"}
     for c in summary.columns:
         if c in text_cols:
             continue
         if c.endswith("(mL)"):
-            cfgcols[c] = st.column_config.NumberColumn(c, format="%.0f")
+            cfgcols[c], numfmt[c] = st.column_config.NumberColumn(c, format="%.0f"), "{:.0f}"
         elif "(%)" in c:
-            cfgcols[c] = st.column_config.NumberColumn(c, format="%.1f")
+            cfgcols[c], numfmt[c] = st.column_config.NumberColumn(c, format="%.1f"), "{:.1f}"
         elif c.startswith("Swatches"):
-            cfgcols[c] = st.column_config.NumberColumn(c, format="%g")
+            cfgcols[c], numfmt[c] = st.column_config.NumberColumn(c, format="%g"), "{:g}"
         elif c.startswith("Samples with"):
-            cfgcols[c] = st.column_config.NumberColumn(c, format="%d")
+            cfgcols[c], numfmt[c] = st.column_config.NumberColumn(c, format="%d"), "{:.0f}"
     if "Sediment check" in summary.columns and summary["Sediment check"].ne("").any():
         bad = summary[summary["Sediment check"].ne("")]
         st.warning("Check these sediment samplings: the amount taken was as large as the sediment estimated to be present, so the "
@@ -2308,7 +2309,7 @@ def balance_tab(refs):
         colour = {"LOW": "background-color: rgba(255, 0, 0, 0.28)", "HIGH": "background-color: rgba(255, 165, 0, 0.28)"}
         try:
             shown = summary.style.apply(lambda row: [colour.get(row["Sediment flag"], "") if c in hot else "" for c in row.index],
-                                        axis=1)
+                                        axis=1).format(numfmt, na_rep="")   # without this, styled numbers show 6 decimals
         except Exception:
             shown = summary
     st.dataframe(shown, hide_index=True, use_container_width=True, column_config=cfgcols)
