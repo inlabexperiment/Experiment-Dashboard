@@ -3569,4 +3569,4 @@ def _alerts_recipients():
 # Main
 # ----------------------------------------------------------------------------
 {"Dashboard": dashboard_tab, "Enter data": entry_tab, "Manual data": manual_tab, "Sample inventory": samples_tab, "Current balances": balances_page,
- "Observations": observations_tab, "Photos": photos_tab, "Sensor exclusions": exclusions_tab", Alerts": alerts_tab}[page]()
+ "Observations": observations_tab, "Photos": photos_tab, "Sensor exclusions": exclusions_tab, "Alerts": alerts_tab}[page]()
