@@ -736,8 +736,6 @@ else:
                     st.rerun()
                 else:
                     st.error("Incorrect password")
-        st.session_state.clear()
-        st.rerun()
 PAGES = ["Dashboard"] + (["Enter data"] if IS_EDITOR else []) + ["Manual data", "Sample inventory", "Current balances", "Observations", "Photos"] + (["Sensor exclusions", "Alerts"] if IS_EDITOR else [])
 page = st.sidebar.radio("Go to", PAGES, key="page")
 st.sidebar.markdown("---")
