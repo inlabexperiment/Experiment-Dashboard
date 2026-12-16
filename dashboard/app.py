@@ -728,7 +728,7 @@ if HAS_LOGIN:
     if st.sidebar.button("Log out", use_container_width=True):
         st.session_state.clear()
         st.rerun()
-PAGES = ["Dashboard"] + (["Enter data"] if IS_EDITOR else []) + ["Manual data", "Sample inventory", "Current balances", "Observations", "Photos"] + (["Sensor exclusions"] if IS_EDITOR else [])
+PAGES = ["Dashboard"] + (["Enter data"] if IS_EDITOR else []) + ["Manual data", "Sample inventory", "Current balances", "Observations", "Photos"] + (["Sensor exclusions", "Alerts"] if IS_EDITOR else [])
 page = st.sidebar.radio("Go to", PAGES, key="page")
 st.sidebar.markdown("---")
 st.session_state.setdefault("start_date", now_local_date() - timedelta(days=29))
@@ -1135,6 +1135,7 @@ def continuous_export_section():
 
 
 def dashboard_tab():
+    alert_pause_banner()
     continuous_section()
     corrections_notice()
     continuous_export_section()
@@ -3568,4 +3569,4 @@ def _alerts_recipients():
 # Main
 # ----------------------------------------------------------------------------
 {"Dashboard": dashboard_tab, "Enter data": entry_tab, "Manual data": manual_tab, "Sample inventory": samples_tab, "Current balances": balances_page,
- "Observations": observations_tab, "Photos": photos_tab, "Sensor exclusions": exclusions_tab}[page]()
+ "Observations": observations_tab, "Photos": photos_tab, "Sensor exclusions": exclusions_tab", Alerts": alerts_tab}[page]()
