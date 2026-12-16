@@ -3135,6 +3135,434 @@ def photos_tab():
         else:
             show(sub, "ph_p3", "aquarium", headers=True)
 
+# ============================================================================
+# ALERTS PAGE  -  paste this whole block into app.py
+#   Where:  ABOVE the last two lines of the file (the  {"Dashboard": dashboard_tab, ...}[page]()  line)
+#   Also do the 4 small edits listed in the setup guide (Part F): PAGES list, page dictionary,
+#   pause banner on the dashboard, and the optional SLACK_WEBHOOK_URL secret.
+# Needs nothing new in requirements.txt.
+# ============================================================================
+SLACK_WEBHOOK_URL = str(secret("SLACK_WEBHOOK_URL", "") or "").strip()   # optional: lets the app post pause notices to Slack
+
+
+def slack_post(text):
+    if not SLACK_WEBHOOK_URL:
+        return
+    try:
+        requests.post(SLACK_WEBHOOK_URL, json={"text": text}, timeout=10)
+    except Exception:
+        pass
+
+
+def update_rows(table, params, row):
+    r = requests.patch(f"{SUPABASE_URL}/rest/v1/{table}",
+                       headers=_headers({"Content-Type": "application/json", "Prefer": "return=minimal"}),
+                       params=params, json=row, timeout=60)
+    _check(r)
+
+
+def _utc_now_z(offset_minutes=0):
+    return (pd.Timestamp.now(tz="UTC") + pd.Timedelta(minutes=offset_minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _local_str(ts, fmt="%b %d %H:%M"):
+    return pd.Timestamp(ts).tz_convert(DISPLAY_TZ).strftime(fmt)
+
+
+def _dur(minutes):
+    return f"{minutes} min" if minutes < 120 else f"{minutes // 60} h"
+
+
+# ---- pause banner (shown on the Dashboard to everyone) ----------------------
+@st.cache_data(ttl=30, show_spinner=False)
+def active_pauses():
+    return select_all("alert_pauses", {"select": "*", "paused_until": f"gt.{_utc_now_z()}", "order": "paused_until.asc"})
+
+
+def alert_pause_banner():
+    try:
+        rows = active_pauses()
+    except Exception:
+        return
+    for r in rows:
+        scope = "all sensors" if not r.get("sensors") else ", ".join(SENSORS.get(s, s) for s in r["sensors"])
+        why = f" - {r['reason']}" if r.get("reason") else ""
+        st.info(f"Alerts are paused until {_local_str(r['paused_until'], '%b %d %H:%M')} ({scope}){why}")
+
+
+# ---- the page ----------------------------------------------------------------
+def alerts_tab():
+    if not IS_EDITOR:
+        st.error("Editor access is required.")
+        return
+    st.subheader("Alerts")
+    if st.session_state.get("flash_alerts"):
+        st.success(st.session_state.pop("flash_alerts"))
+    st.text_input("Your name (saved with changes and shown in pause notices)", key="alert_user")
+    t_status, t_pause, t_sp, t_thr, t_set, t_rec = st.tabs(
+        ["Status", "Pause", "Setpoints", "Thresholds", "Timing & limits", "Recipients"])
+    with t_status:
+        _alerts_status()
+    with t_pause:
+        _alerts_pause()
+    with t_sp:
+        _alerts_setpoints()
+    with t_thr:
+        _alerts_thresholds()
+    with t_set:
+        _alerts_settings()
+    with t_rec:
+        _alerts_recipients()
+
+
+def _done(msg):
+    st.session_state["flash_alerts"] = msg
+    st.rerun()
+
+
+def _settings_row():
+    rows = select_all("alert_settings", {"select": "*"})
+    return rows[0] if rows else {}
+
+
+# -- Status -----------------------------------------------------------------
+def _alerts_status():
+    try:
+        cfg = _settings_row()
+        states = select_all("alert_state", {"select": "*", "order": "first_seen.asc"})
+    except Exception as e:
+        st.error(f"Could not load alert status (did you run alerts_setup.sql?): {e}")
+        return
+    if not cfg.get("alerts_enabled", True):
+        st.warning("Alerts are switched OFF (master switch on the 'Timing & limits' tab).")
+    last = cfg.get("last_run")
+    if not last:
+        st.warning("The checker has not run yet.")
+    else:
+        age = pd.Timestamp.now(tz="UTC") - pd.Timestamp(last)
+        (st.error if age > pd.Timedelta(minutes=20) else st.success)(
+            f"Checker last ran {fmt_age(age)} ago" + (" - it should run every 5 minutes, check cron-job.org." if age > pd.Timedelta(minutes=20) else "."))
+
+    status = cfg.get("status") or {}
+    st.markdown("**Setpoints in force right now**")
+    sp = status.get("setpoints") or {}
+    for key in ("Elevated", "Ambient"):
+        s = sp.get(key)
+        if not s:
+            st.write(f"- {key}: none entered yet (Setpoints tab)")
+        elif s.get("moving"):
+            st.write(f"- {key}: changing toward **{s['target']:g} C**; the allowed centre band is now {s['lo']:g} to {s['hi']:g} C")
+        else:
+            st.write(f"- {key}: holding **{s['target']:g} C**")
+    groups = status.get("groups") or {}
+    if groups:
+        st.markdown("**Limits being checked right now**")
+        tbl = []
+        for name, g in groups.items():
+            g = g or {}
+            f = lambda v: "off" if v is None else f"{v:g}"
+            tbl.append({"Group": name, "Warn below": f(g.get("warn_low")), "Warn above": f(g.get("warn_high")),
+                        "Critical below": f(g.get("crit_low")), "Critical above": f(g.get("crit_high")),
+                        "Setpoint changing": "yes" if g.get("moving") else ""})
+        st.dataframe(pd.DataFrame(tbl), hide_index=True, use_container_width=True)
+        st.caption("Refreshed by the checker every 5 minutes, so a change you just saved can take a few minutes to show here.")
+
+    st.markdown("**Open alerts**")
+    if not states:
+        st.caption("None.")
+    for s in states:
+        label = "Data uploader" if s["sensor"] == "uploader" else SENSORS.get(s["sensor"], s["sensor"])
+        st.write(f"{'🔴' if s['level'] == 'critical' else '🟠'} **{s['level']}** - {s.get('detail') or label} "
+                 f"(since {_local_str(s['first_seen'])})")
+
+
+# -- Pause ------------------------------------------------------------------
+def _alerts_pause():
+    st.caption("Pausing stops alerts for the chosen sensors until the time you pick, then alerts come back ON by themselves. "
+               "Readings taken while paused are ignored afterwards, so putting a probe back in the water won't trigger an alert straight away.")
+    with st.form("pause_form"):
+        mins = st.selectbox("Pause for", [15, 30, 60, 120, 480, 1440], index=1, format_func=_dur)
+        which = st.multiselect("Sensors (leave empty to pause ALL sensors)", list(SENSORS), format_func=SENSORS.get)
+        reason = st.text_input("Reason", value="Sampling")
+        go = st.form_submit_button("Pause alerts")
+    if go:
+        try:
+            who = st.session_state.get("alert_user") or None
+            insert_row("alert_pauses", {"sensors": which or None, "paused_until": _utc_now_z(mins),
+                                        "reason": reason or None, "created_by": who})
+            active_pauses.clear()
+            scope = "all sensors" if not which else ", ".join(SENSORS[s] for s in which)
+            slack_post(f"⏸️ Alerts paused for {_dur(mins)} ({scope}){': ' + reason if reason else ''}"
+                       f"{' - by ' + who if who else ''}.")
+            _done(f"Alerts paused for {_dur(mins)}.")
+        except Exception as e:
+            st.error(str(e))
+    st.markdown("**Active pauses**")
+    try:
+        rows = select_all("alert_pauses", {"select": "*", "paused_until": f"gt.{_utc_now_z()}", "order": "paused_until.asc"})
+    except Exception as e:
+        st.error(str(e))
+        return
+    if not rows:
+        st.caption("None - alerts are on.")
+    for r in rows:
+        c = st.columns([4, 2, 2, 2])
+        c[0].write("All sensors" if not r.get("sensors") else ", ".join(SENSORS.get(s, s) for s in r["sensors"]))
+        c[1].write(f"until {_local_str(r['paused_until'])}")
+        c[2].write(r.get("reason") or "")
+        if c[3].button("Resume now", key=f"resume_{r['id']}"):
+            try:
+                update_rows("alert_pauses", {"id": f"eq.{r['id']}"}, {"paused_until": _utc_now_z(), "end_announced": True})
+                active_pauses.clear()
+                slack_post("▶️ Alert pause ended early. Alerts are active again.")
+                _done("Alerts resumed.")
+            except Exception as e:
+                st.error(str(e))
+
+
+# -- Setpoints --------------------------------------------------------------
+def _plan_value(key, when):
+    plan = SETPOINT_PLAN.get(f"{when:%Y-%m}")
+    return None if not plan else float(plan[2] if key == "Ambient" else plan[3])
+
+
+def _alerts_setpoints():
+    st.caption("Enter what the system is ACTUALLY being taken to and when it really started, not what app.py's plan says. "
+               "Temperature limits are measured from this. While a change is under way the allowed range stretches from the "
+               "previous step to the current step (the water lags behind each step), then narrows to the target after the settling time.")
+    try:
+        status = (_settings_row().get("status") or {}).get("setpoints") or {}
+        actions = select_all("setpoint_actions", {"select": "*", "order": "start_ts.desc", "limit": 12})
+    except Exception as e:
+        st.error(f"Could not load setpoints: {e}")
+        return
+    st.markdown("**Start a setpoint change**")
+    c1, c2 = st.columns(2)
+    key = c1.selectbox("Which setpoint", ["Elevated", "Ambient"], key="sp_key")
+    held = (status.get(key) or {}).get("target")
+    plan_now = _plan_value(key, now_local_date())
+    to_val = c2.number_input("New target (C) - the value you can really hold", value=float(plan_now) if plan_now is not None else None,
+                             step=0.5, placeholder="e.g. 10", key=f"sp_to_{key}",
+                             help="Pre-filled from this month's plan in app.py. If the system can't reach the plan "
+                                  "(chiller limit), enter the value it can actually hold.")
+    from_val = c1.number_input("Currently holding (C)", value=float(held) if held is not None else None, step=0.5,
+                               placeholder="blank = jump straight to the target", key=f"sp_from_{key}_{held}")
+    d1, d2 = st.columns(2)
+    sd = d1.date_input("Starts (date)", value=now_local_date(), key="sp_date",
+                       help="Can be in the past if you started the change earlier and are only entering it now.")
+    stime = d2.time_input("Starts (time)", value=pd.Timestamp.now(tz=DISPLAY_TZ).time().replace(second=0, microsecond=0), key="sp_time")
+    e1, e2 = st.columns(2)
+    steps = int(e1.number_input("Number of steps (4 = 25% of the change each step; 1 = immediate)", 1, 20, 4, key="sp_steps"))
+    step_h = float(e2.number_input("Hours between steps", 1.0, 168.0, 24.0, step=1.0, key="sp_hours"))
+    note = st.text_input("Note (optional)", key="sp_note", placeholder="e.g. waited until after sampling")
+    if to_val is not None:
+        start_local = pd.Timestamp(datetime.combine(sd, stime))
+        f0 = from_val if from_val is not None else to_val
+        prev = [{"Step": i, "Takes effect": (start_local + pd.Timedelta(hours=step_h * (i - 1))).strftime("%a %b %d %H:%M"),
+                 "Value (C)": round(f0 + (to_val - f0) * i / steps, 2)} for i in range(1, steps + 1)]
+        st.dataframe(pd.DataFrame(prev), hide_index=True, use_container_width=True)
+    if st.button("Save setpoint change", key="sp_save"):
+        if to_val is None:
+            st.error("Enter the new target.")
+        else:
+            try:
+                insert_row("setpoint_actions", {
+                    "setpoint_key": key, "start_ts": local_to_utc(datetime.combine(sd, stime)).isoformat(),
+                    "from_value": from_val, "to_value": to_val, "steps": steps, "step_hours": step_h,
+                    "note": note or None, "created_by": st.session_state.get("alert_user") or None})
+                _done("Setpoint change saved. The checker picks it up on its next run (within 5 minutes).")
+            except Exception as e:
+                st.error(str(e))
+
+    st.markdown("**Recent setpoint changes**")
+    if not actions:
+        st.caption("None entered yet. Temperature groups can't be range-checked until you enter a setpoint for Elevated and for Ambient.")
+    for a in actions:
+        c = st.columns([2, 3, 3, 3, 1])
+        c[0].write(a["setpoint_key"])
+        c[1].write(f"from {_local_str(a['start_ts'], '%b %d %Y %H:%M')}")
+        frm = "" if a.get("from_value") is None else f"{float(a['from_value']):g} -> "
+        c[2].write(f"{frm}{float(a['to_value']):g} C in {a['steps']} step(s) / {float(a['step_hours']):g} h")
+        c[3].write(a.get("note") or "")
+        if c[4].button("Delete", key=f"del_sp_{a['id']}"):
+            try:
+                delete_rows("setpoint_actions", {"id": f"eq.{a['id']}"})
+                _done("Deleted.")
+            except Exception as e:
+                st.error(str(e))
+
+
+# -- Thresholds -------------------------------------------------------------
+def _from_store(v, mode, low):
+    if v is None:
+        return None
+    return abs(float(v)) if mode == "setpoint" else float(v)
+
+
+def _to_store(x, mode, low):
+    if x is None:
+        return None
+    return (-abs(x) if low else abs(x)) if mode == "setpoint" else float(x)
+
+
+def _rule_editor(r, new=False):
+    rid = r.get("id", "new")
+    k = lambda n: f"alr_{rid}_{n}"
+    name = st.text_input("Group name", value=r.get("group_name", ""), key=k("name"), disabled=not new)
+    sensors = st.multiselect("Sensors in this group", list(SENSORS), format_func=SENSORS.get,
+                             default=[s for s in r.get("sensors", []) if s in SENSORS], key=k("sens"))
+    stored_mode = r.get("mode", "setpoint")
+    mode = st.radio("Limits are given as", ["setpoint", "absolute"], horizontal=True, key=k("mode"),
+                    index=0 if stored_mode == "setpoint" else 1,
+                    format_func=lambda m: "Distance from the setpoint in force" if m == "setpoint" else "Fixed values")
+    sp_key = None
+    if mode == "setpoint":
+        sp_key = st.selectbox("Follows the setpoint", ["Elevated", "Ambient"], key=k("spkey"),
+                              index=0 if r.get("setpoint_key", "Elevated") == "Elevated" else 1)
+    co2_only = bool(sensors) and all(s.startswith("co2") for s in sensors)
+    step, unit = (10.0, "ppm") if co2_only else (0.5, "C")
+
+    def num(label, field, low, col):
+        v = _from_store(r.get(field), stored_mode, low)
+        return col.number_input(label, value=v, step=step, placeholder="not checked", key=k(field))
+
+    c1, c2 = st.columns(2)
+    if mode == "setpoint":
+        wl = num(f"Warning: below setpoint by ({unit})", "warn_low", True, c1)
+        wh = num(f"Warning: above setpoint by ({unit})", "warn_high", False, c2)
+        cl = num(f"Critical: below setpoint by ({unit})", "crit_low", True, c1)
+        ch = num(f"Critical: above setpoint by ({unit})", "crit_high", False, c2)
+    else:
+        wl = num(f"Warning: below ({unit})", "warn_low", True, c1)
+        wh = num(f"Warning: above ({unit})", "warn_high", False, c2)
+        cl = num(f"Critical: below ({unit})", "crit_low", True, c1)
+        ch = num(f"Critical: above ({unit})", "crit_high", False, c2)
+    st.caption("Leave a box empty to not check that limit. If you switch between the two styles, re-check the numbers.")
+    when = None
+    if st.checkbox("Start on a later date instead of right away", key=k("sched")):
+        d = st.date_input("Start date (midnight, local time)", value=now_local_date(), key=k("start"))
+        when = local_to_utc(datetime.combine(d, time(0, 0))).isoformat()
+    row = lambda active: {
+        "group_name": name.strip(), "sensors": sensors, "mode": mode, "setpoint_key": sp_key,
+        "warn_low": _to_store(wl, mode, True), "warn_high": _to_store(wh, mode, False),
+        "crit_low": _to_store(cl, mode, True), "crit_high": _to_store(ch, mode, False),
+        "active": active, "effective_from": when or _utc_now_z(),
+        "created_by": st.session_state.get("alert_user") or None}
+    b1, b2 = st.columns([1, 1])
+    if b1.button("Add group" if new else "Save", key=k("save")):
+        if not name.strip() or not sensors:
+            st.error("Give the group a name and at least one sensor.")
+        else:
+            try:
+                insert_row("alert_rules", row(True))
+                _done("Saved. The checker uses it from its next run.")
+            except Exception as e:
+                st.error(str(e))
+    if not new and b2.button("Remove group", key=k("del")):
+        try:
+            insert_row("alert_rules", row(False))
+            _done("Group removed (its history is kept).")
+        except Exception as e:
+            st.error(str(e))
+
+
+def _alerts_thresholds():
+    st.caption("Temperature groups: limits are measured from the setpoint in force (set on the Setpoints tab), so they follow "
+               "each step of a transition automatically. CO2 groups: fixed values. Each save is kept as history.")
+    try:
+        rules = select_all("alert_rules_current", {"select": "*", "order": "group_name.asc"})
+    except Exception as e:
+        st.error(f"Could not load thresholds: {e}")
+        return
+    for r in [x for x in rules if x.get("active", True)]:
+        with st.expander(r["group_name"]):
+            _rule_editor(r)
+    with st.expander("Add a new sensor group"):
+        _rule_editor({}, new=True)
+
+
+# -- Timing & limits --------------------------------------------------------
+def _alerts_settings():
+    try:
+        cfg = _settings_row()
+    except Exception as e:
+        st.error(str(e))
+        return
+    with st.form("alert_settings_form"):
+        enabled = st.checkbox("Alerts enabled (master switch)", value=bool(cfg.get("alerts_enabled", True)))
+        a, b = st.columns(2)
+        warn = a.number_input("Warning after being outside the warning limits for (min)", 1, 720, int(cfg.get("warn_minutes", 15)))
+        crit = b.number_input("Critical after being outside the critical limits for (min)", 1, 720, int(cfg.get("crit_minutes", 10)))
+        esc = a.number_input("A warning that lasts this long becomes critical (min)", 5, 2880, int(cfg.get("escalate_minutes", 60)))
+        nod = b.number_input("Sensor with no readings for (min)", 5, 2880, int(cfg.get("no_data_minutes", 60)))
+        upl = a.number_input("Uploader sent nothing at all for (min)", 5, 2880, int(cfg.get("uploader_down_minutes", 60)))
+        rem = b.number_input("Repeat unresolved CRITICAL alerts every (hours, 0 = never)", 0, 72, int(cfg.get("reminder_hours", 6)))
+        settle = a.number_input("Settling time after the LAST step of a setpoint change (hours)", 0, 96, int(cfg.get("settle_hours", 12)),
+                                help="After the final step, the allowed band stays wide for this long while the water catches up.")
+        st.markdown("**Implausible readings** (treated as a sensor fault, not as a real temperature / CO2 value)")
+        c, d = st.columns(2)
+        tmin = c.number_input("Temperature below (C)", value=float(cfg.get("temp_fault_min", 0)), step=1.0)
+        tmax = d.number_input("Temperature above (C)", value=float(cfg.get("temp_fault_max", 70)), step=1.0)
+        cmin = c.number_input("CO2 below (ppm)", value=float(cfg.get("co2_fault_min", 0)), step=10.0)
+        cmax = d.number_input("CO2 above (ppm)", value=float(cfg.get("co2_fault_max", 10000)), step=100.0)
+        go = st.form_submit_button("Save")
+    if go:
+        try:
+            update_rows("alert_settings", {"id": "eq.1"}, {
+                "alerts_enabled": enabled, "warn_minutes": int(warn), "crit_minutes": int(crit), "escalate_minutes": int(esc),
+                "no_data_minutes": int(nod), "uploader_down_minutes": int(upl), "reminder_hours": int(rem),
+                "settle_hours": int(settle), "temp_fault_min": tmin, "temp_fault_max": tmax,
+                "co2_fault_min": cmin, "co2_fault_max": cmax, "updated_at": _utc_now_z()})
+            _done("Saved.")
+        except Exception as e:
+            st.error(str(e))
+
+
+# -- Recipients -------------------------------------------------------------
+def _alerts_recipients():
+    st.caption("'Warnings and critical' people get every email alert. 'Critical only' people get only critical ones. "
+               "Slack posts everything to the alerts channel regardless.")
+    with st.form("add_recipient", clear_on_submit=True):
+        a, b, c = st.columns(3)
+        nm = a.text_input("Name")
+        em = b.text_input("Email")
+        rc = c.selectbox("Receives", ["all", "critical"],
+                         format_func=lambda x: "Warnings and critical" if x == "all" else "Critical only")
+        go = st.form_submit_button("Add recipient")
+    if go:
+        if not nm.strip() or not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", em.strip()):
+            st.error("Enter a name and a valid email address.")
+        else:
+            try:
+                insert_row("alert_recipients", {"name": nm.strip(), "email": em.strip().lower(), "receives": rc})
+                _done("Recipient added.")
+            except Exception as e:
+                st.error(str(e))
+    try:
+        rows = select_all("alert_recipients", {"select": "*", "order": "name.asc"})
+    except Exception as e:
+        st.error(str(e))
+        return
+    if not rows:
+        st.warning("No recipients yet: nobody will get emails until you add someone.")
+    for r in rows:
+        c = st.columns([2, 3, 2, 1, 1])
+        c[0].write(r["name"])
+        c[1].write(r["email"])
+        c[2].write("Warnings and critical" if r["receives"] == "all" else "Critical only")
+        if c[3].button("Turn off" if r["active"] else "Turn on", key=f"rec_t_{r['id']}"):
+            try:
+                update_rows("alert_recipients", {"id": f"eq.{r['id']}"}, {"active": not r["active"]})
+                _done("Updated.")
+            except Exception as e:
+                st.error(str(e))
+        if c[4].button("Delete", key=f"rec_d_{r['id']}"):
+            try:
+                delete_rows("alert_recipients", {"id": f"eq.{r['id']}"})
+                _done("Deleted.")
+            except Exception as e:
+                st.error(str(e))
+
 
 # ----------------------------------------------------------------------------
 # Main
