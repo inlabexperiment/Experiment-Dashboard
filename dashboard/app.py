@@ -105,12 +105,11 @@ INVENTORY_MODE_PARAMS = WATER_IO_PARAMS + INVENTORY_ONLY_PARAMS
 ENTRY_PARAMS = ([p for p in MANUAL_PARAMS if p not in HIDDEN_ENTRY]
                 + [p for p in WATER_IO_PARAMS if p not in MANUAL_PARAMS and p not in HIDDEN_ENTRY])   # probe view
 INVENTORY_ENTRY_PARAMS = [p for p in INVENTORY_MODE_PARAMS if p not in HIDDEN_ENTRY]                   # swatch / sediment / water view
-# Two sampling rounds per date, named by OUR day (the tank light cycle is reversed). EDIT THE NAMES HERE if you like.
-# The first round keeps the plain parameter name (so all older data counts as that round); second-round rows are
-# stored with NIGHT_TAG added to the name. Renaming the rounds does not affect saved data.
-FIRST_ROUND = "Start of workday"   # usually the tanks' early evening
-SECOND_ROUND = "End of workday"    # usually the end of the tanks' night, sometimes their early morning
-TIMEPOINTS = [FIRST_ROUND, SECOND_ROUND]
+# Normally there is one measurement per aquarium per date; a second same-day one can be added on Enter data.
+# The first (or only) one keeps the plain parameter name; the second is stored with NIGHT_TAG added to the name
+# (the tag is just an internal marker, it says nothing about the time of day).
+FIRST_ROUND = "1st"
+SECOND_ROUND = "2nd"
 NIGHT_TAG = " [night]"
 
 # Short column headers for the data-entry table (the grid can't wrap long headers). The full name is
@@ -639,7 +638,7 @@ def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param
                 mean=("value", "mean"), sd=("value", "std"), n=("value", "count"), secs=("secs", "mean"))
             agg["when"] = EPOCH + pd.to_timedelta(agg["secs"], unit="s")
             agg["sd"] = agg["sd"].fillna(0.0)
-            for (treat, mat, tp), g in agg.groupby(["treatment", "material", "timepoint"]):
+            for (treat, mat), g in agg.groupby(["treatment", "material"]):
                 g = g.sort_values("when")
                 color = palette.get(treat, FALLBACK_COLOR)
                 shape = MATERIAL_SHAPES.get(mat, "x")
@@ -647,12 +646,12 @@ def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param
                 fig.add_trace(go.Scatter(
                     x=g["when"], y=g["mean"], mode="lines+markers" if connect else "markers",
                     yaxis="y" if same_axis else "y2", line=dict(color=color, width=1, dash="dot"),
-                    name=f"{treat} - {mat} ({tp.lower()})", legendgroup=treat, opacity=0.5 if tp == SECOND_ROUND else 1,
+                    name=f"{treat} - {mat}", legendgroup=treat,
                     error_y=dict(type="data", array=g["sd"].tolist(), visible=True,
                                  thickness=1.2, width=3, color=color),
                     marker=dict(symbol=shape, size=10, color=color, line=line),
                     text=[f"mean of {n} aquaria" + (f", SD {sd:.3g}" if n > 1 else "") for n, sd in zip(g["n"], g["sd"])],
-                    hovertemplate=(f"<b>{treat} - {mat} ({tp.lower()})</b><br>%{{x|%b %d, %H:%M}}<br>"
+                    hovertemplate=(f"<b>{treat} - {mat}</b><br>%{{x|%b %d, %H:%M}}<br>"
                                    f"{overlay_param}: %{{y:.3g}}<br>%{{text}}<extra></extra>"),
                 ))
                 n_traces += 1
@@ -915,7 +914,7 @@ def spot_check_section():
     connect = c5.checkbox("Connect points with lines", value=True, key="sp_connect")
     df = df[df["material"].isin(shown)]
     st.caption("Uses the sidebar dates. Colour = treatment, shape = contents; each point is the mean of the "
-               "replicate aquaria (same treatment + contents) at that day and timepoint (end of workday is faded), error bars = SD.")
+               "replicate aquaria (same treatment + contents) for each measurement that day, error bars = SD.")
     if spc_note:
         st.caption(spc_note)
     x_range = [pd.Timestamp(start_d), pd.Timestamp(end_d) + pd.Timedelta(days=1)]
@@ -1202,12 +1201,15 @@ def entry_tab():
     if st.session_state.get("flash"):
         st.success(st.session_state.pop("flash"))
 
-    c1, c_tp, c2 = st.columns([1, 1, 3])
+    c1, c2 = st.columns([1, 4])
     sample_date = c1.date_input("Date sampled", value=now_local_date(), key="entry_date")
-    timepoint = c_tp.radio("Timepoint", TIMEPOINTS, horizontal=True, key="entry_timepoint")
     entry_mode = c2.radio("What are you entering?", ENTRY_MODES, horizontal=True, key="entry_mode",
                           help="Both views save to the same table. Saving one never deletes what was entered in the other.")
     probe_mode = entry_mode == ENTRY_MODES[0]
+    second = st.checkbox("Add a second same-day measurement", key=f"entry_second_{sample_date}",
+                         help="Leave unticked for the usual single measurement. Tick to enter, view or edit a second one "
+                              "for this date; the first is left as it is. Enter the times so the two plot correctly.")
+    timepoint = SECOND_ROUND if second else FIRST_ROUND
 
     st.markdown("**1. Choose which aquaria were sampled** (you can add or remove individual rows in the table below)")
     b = st.columns([2, 2, 2, 1, 1])
@@ -1232,6 +1234,10 @@ def entry_tab():
     base_names = existing_all["parameter"].astype(str).str.removesuffix(NIGHT_TAG)
     is_night = existing_all["parameter"].astype(str).str.endswith(NIGHT_TAG)
     in_db = set(base_names)
+    if second:
+        st.info("You are entering the SECOND measurement for this date.")
+    elif is_night.any():
+        st.info("This date also has a second measurement. Tick the box above to see or edit it.")
     if probe_mode:
         cols = ENTRY_PARAMS + sorted(in_db - set(ENTRY_PARAMS) - set(INVENTORY_ONLY_PARAMS) - {PROBE_RETURNED_PARAM})
     else:
@@ -1280,14 +1286,14 @@ def entry_tab():
     st.markdown("**2. Type the values** (Tab / Enter to move; leave blanks empty)")
     st.caption(f"Replenishment water: enter the volume added to each aquarium (mL) in the \"{ENTRY_LABELS[REPLENISH_PARAM]}\" "
                "column and the water source in Notes. It is recorded and listed on the Manual data page but not plotted. "
-               "One volume per aquarium per date and timepoint: if water was added more than once in a round, enter the total and say so in Notes.")
+               "One volume per aquarium per measurement: if water was added more than once, enter the total and say so in Notes.")
     if not probe_mode:
         st.caption("Swatches lost / discarded, extra sediment removed and extra water removed are recorded here (not plotted). "
                    "Sediment amount: only needed when there was Low or High sediment (blank is treated as Normal). It sets how "
                    "much sediment the Current balances page assumes was there when sediment was taken out.")
     if existing_ids:
-        st.caption(f"{len(existing_ids)} aquaria already saved for {sample_date} ({timepoint}) in this entry type. They are shown below; "
-                   "saving replaces this entry type for this date and timepoint with what is in the table (everything else is left alone).")
+        st.caption(f"{len(existing_ids)} aquaria already saved for {sample_date} ({timepoint} measurement) in this entry type. They are shown below; "
+                   "saving replaces this entry type for this date and measurement with what is in the table (everything else is left alone).")
     sig = hashlib.md5(("|".join(ids) + str(sample_date) + timepoint + "|".join(cols)).encode()).hexdigest()[:10]
     # The editor key changes (fill_n) whenever Quick fill rebuilds the table, which resets the editor to the new values.
     ekey = f"sheet_{sig}_{st.session_state.get('save_n', 0)}_{st.session_state.get('fill_n', 0)}"
@@ -1359,13 +1365,13 @@ def entry_tab():
             f"Probe water was returned to the aquaria ({WB_PROBE_ML:g} mL, so don't deduct it from the water balance)",
             value=bool(saved_flags) and all(v == 1 for v in saved_flags.values()),
             key=f"returned_{sample_date}_{timepoint}_{st.session_state.get('save_n', 0)}",
-            help="Applies to every aquarium in this table with probe values, for this date and timepoint.")
+            help="Applies to every aquarium in this table with probe values, for this date and measurement.")
         if len(set(saved_flags.values())) > 1:
             st.warning("The saved aquaria have different answers for this. Saving applies the checkbox to all of them.")
 
     allow_empty = False
     if existing_ids:
-        allow_empty = st.checkbox("Allow saving an empty sheet (this DELETES everything of this entry type for this date and timepoint)")
+        allow_empty = st.checkbox("Allow saving an empty sheet (this DELETES everything of this entry type for this date and measurement)")
 
     if st.button("Save sheet", type="primary"):
         rows, errors, seen = [], [], set()
@@ -1417,7 +1423,7 @@ def entry_tab():
                 clear_manual_caches()
                 st.session_state["save_n"] = st.session_state.get("save_n", 0) + 1
                 st.session_state.pop("entry_seed", None)   # forget any Quick fill table; the saved data is reloaded
-                st.session_state["flash"] = f"Saved {n} values for {sample_date} ({timepoint})."
+                st.session_state["flash"] = f"Saved {n} values for {sample_date} ({timepoint} measurement)."
                 st.rerun()
             except RuntimeError as e:
                 st.error(str(e))
@@ -1481,6 +1487,7 @@ def manual_tab():
                     [SEDIMENT_LEVELS.get(int(round(v)), "") if flag and pd.notna(v) else "" for flag, v in zip(is_sed, view["value"])])
         view["flag"] = ["LOW SEDIMENT" if flag and v == 1 else ("HIGH SEDIMENT" if flag and v == 3 else "")
                         for flag, v in zip(is_sed, view["value"])]
+    view = view.rename(columns={"timepoint": "measurement"})
     shown = view
     if "flag" in view.columns:   # red rows = low sediment, amber = high (display only; the CSV has the flag column)
         try:
@@ -2265,7 +2272,7 @@ def balance_tab(refs):
         st.error(f"No T0 date is set for {exp} (T0_DATES in app.py).")
         return
     st.subheader(f"Water, sediment and plastic balance: {exp}")
-    probe_txt = (f"{WB_PROBE_ML:g} mL of probe water is removed at each timepoint with probe data, unless "
+    probe_txt = (f"{WB_PROBE_ML:g} mL of probe water is removed for each probe measurement, unless "
                  "'Probe water was returned' was ticked on Enter data. Older entries with no answer are "
                  + ("treated as not returned." if cfg["probe"] == "always"
                     else "only counted on dates that aquarium also had a sample logged."))
