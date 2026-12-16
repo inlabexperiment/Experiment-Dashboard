@@ -208,24 +208,8 @@ def _matches(entered, expected):
     return bool(expected) and hmac.compare_digest(entered.encode(), str(expected).encode())
 
 
-HAS_LOGIN = bool(APP_PASSWORD or EDITOR_PASSWORD)
 if "role" not in st.session_state:
-    st.session_state["role"] = None if HAS_LOGIN else "editor"  # no passwords set at all = open access
-
-if st.session_state["role"] is None:
-    st.title("Aquarium monitoring")
-    pw = st.text_input("Password", type="password")
-    if pw:
-        if _matches(pw, EDITOR_PASSWORD):
-            st.session_state["role"] = "editor"
-            st.rerun()
-        elif _matches(pw, APP_PASSWORD):
-            st.session_state["role"] = "viewer"
-            st.rerun()
-        else:
-            st.error("Incorrect password")
-    st.stop()
-
+    st.session_state["role"] = "viewer"   # everyone can view; editing needs the editor password
 IS_EDITOR = st.session_state["role"] == "editor"
 
 
@@ -721,11 +705,24 @@ def set_devices(devs, pos):
 
 
 st.sidebar.title("Aquarium monitoring")
-if HAS_LOGIN:
-    st.sidebar.caption(f"Signed in as {'editor' if IS_EDITOR else 'viewer'}")
-    if not IS_EDITOR and not EDITOR_PASSWORD:
-        st.sidebar.caption("Editing is off: no EDITOR_PASSWORD is set in the app's Secrets.")
+
+if IS_EDITOR:
+    st.sidebar.caption("Signed in as editor")
     if st.sidebar.button("Log out", use_container_width=True):
+        st.session_state.clear()
+        st.rerun()
+else:
+    with st.sidebar.expander("Editor login"):
+        if not EDITOR_PASSWORD:
+            st.caption("Editing is off: no EDITOR_PASSWORD is set in the app's Secrets.")
+        else:
+            _pw = st.text_input("Editor password", type="password", key="editor_pw")
+            if _pw:
+                if _matches(_pw, EDITOR_PASSWORD):
+                    st.session_state["role"] = "editor"
+                    st.rerun()
+                else:
+                    st.error("Incorrect password")
         st.session_state.clear()
         st.rerun()
 PAGES = ["Dashboard"] + (["Enter data"] if IS_EDITOR else []) + ["Manual data", "Sample inventory", "Current balances", "Observations", "Photos"] + (["Sensor exclusions", "Alerts"] if IS_EDITOR else [])
@@ -740,15 +737,15 @@ qc[0].button("7 d", on_click=set_range, args=(6,), use_container_width=True)
 qc[1].button("30 d", on_click=set_range, args=(29,), use_container_width=True)
 qc[2].button("90 d", on_click=set_range, args=(89,), use_container_width=True)
 
-res_name, tmin, tmax, cmin, cmax = "Auto", 2.0, 40.0, 0.0, 5000.0
+res_name, tmin, tmax, cmin, cmax = "Auto", 0.0, 70.0, 0.0, 5000.0
 if page == "Dashboard":
     res_name = st.sidebar.selectbox("Time resolution", list(RESOLUTIONS), help=(
         "Each plotted point is the median of the readings in that time window. "
         "Auto keeps plots fast; choose Raw to see individual readings."))
     with st.sidebar.expander("Data cleaning limits"):
         st.caption("Readings outside these limits are treated as missing (NA).")
-        tmin = st.number_input("Temperature min (C)", value=2.0)
-        tmax = st.number_input("Temperature max (C)", value=40.0)
+        tmin = st.number_input("Temperature min (C)", value=0.0)
+        tmax = st.number_input("Temperature max (C)", value=70.0)
         cmin = st.number_input("CO2 min (ppm)", value=0.0)
         cmax = st.number_input("CO2 max (ppm)", value=5000.0)
 if st.sidebar.button("Refresh data", use_container_width=True):
