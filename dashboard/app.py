@@ -105,9 +105,12 @@ INVENTORY_MODE_PARAMS = WATER_IO_PARAMS + INVENTORY_ONLY_PARAMS
 ENTRY_PARAMS = ([p for p in MANUAL_PARAMS if p not in HIDDEN_ENTRY]
                 + [p for p in WATER_IO_PARAMS if p not in MANUAL_PARAMS and p not in HIDDEN_ENTRY])   # probe view
 INVENTORY_ENTRY_PARAMS = [p for p in INVENTORY_MODE_PARAMS if p not in HIDDEN_ENTRY]                   # swatch / sediment / water view
-# Two sampling rounds per date. Morning rows keep the plain parameter name (so all older data counts as Morning);
-# Night rows are stored with NIGHT_TAG added to the name, so no database change is needed.
-TIMEPOINTS = ["Morning", "Night"]
+# Two sampling rounds per date, named by OUR day (the tank light cycle is reversed). EDIT THE NAMES HERE if you like.
+# The first round keeps the plain parameter name (so all older data counts as that round); second-round rows are
+# stored with NIGHT_TAG added to the name. Renaming the rounds does not affect saved data.
+FIRST_ROUND = "Start of workday"   # usually the tanks' early evening
+SECOND_ROUND = "End of workday"    # usually the end of the tanks' night, sometimes their early morning
+TIMEPOINTS = [FIRST_ROUND, SECOND_ROUND]
 NIGHT_TAG = " [night]"
 
 # Short column headers for the data-entry table (the grid can't wrap long headers). The full name is
@@ -454,12 +457,12 @@ def load_manual(start_d, end_d, parameter=None, include_repl=False):
         if df.empty:
             return pd.DataFrame(columns=MANUAL_COLS)
     night = df["parameter"].str.endswith(NIGHT_TAG)
-    df["timepoint"] = np.where(night, "Night", "Morning")
+    df["timepoint"] = np.where(night, SECOND_ROUND, FIRST_ROUND)
     df["parameter"] = df["parameter"].str.removesuffix(NIGHT_TAG)
     df["value"] = pd.to_numeric(df["value"], errors="coerce")
     df["sample_date"] = pd.to_datetime(df["sample_date"])
-    # when it was measured (if no time was written down: noon for Morning, 22:00 for Night)
-    default_time = pd.Series(np.where(df["timepoint"] == "Night", "22:00:00", "12:00:00"), index=df.index)
+    # when it was measured (if no time was written down: noon for the first round, 17:00 for the second)
+    default_time = pd.Series(np.where(df["timepoint"] == SECOND_ROUND, "17:00:00", "12:00:00"), index=df.index)
     df["when"] = df["sample_date"] + pd.to_timedelta(df["sample_time"].fillna(default_time))
     return df
 
@@ -644,7 +647,7 @@ def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param
                 fig.add_trace(go.Scatter(
                     x=g["when"], y=g["mean"], mode="lines+markers" if connect else "markers",
                     yaxis="y" if same_axis else "y2", line=dict(color=color, width=1, dash="dot"),
-                    name=f"{treat} - {mat} ({tp.lower()})", legendgroup=treat, opacity=0.5 if tp == "Night" else 1,
+                    name=f"{treat} - {mat} ({tp.lower()})", legendgroup=treat, opacity=0.5 if tp == SECOND_ROUND else 1,
                     error_y=dict(type="data", array=g["sd"].tolist(), visible=True,
                                  thickness=1.2, width=3, color=color),
                     marker=dict(symbol=shape, size=10, color=color, line=line),
@@ -912,7 +915,7 @@ def spot_check_section():
     connect = c5.checkbox("Connect points with lines", value=True, key="sp_connect")
     df = df[df["material"].isin(shown)]
     st.caption("Uses the sidebar dates. Colour = treatment, shape = contents; each point is the mean of the "
-               "replicate aquaria (same treatment + contents) at that day and timepoint (night is faded), error bars = SD.")
+               "replicate aquaria (same treatment + contents) at that day and timepoint (end of workday is faded), error bars = SD.")
     if spc_note:
         st.caption(spc_note)
     x_range = [pd.Timestamp(start_d), pd.Timestamp(end_d) + pd.Timedelta(days=1)]
@@ -1234,11 +1237,11 @@ def entry_tab():
     else:
         cols = INVENTORY_ENTRY_PARAMS + sorted((in_db & set(INVENTORY_MODE_PARAMS)) - set(INVENTORY_ENTRY_PARAMS))
     num_cols = [c for c in cols if c != SEDIMENT_AMOUNT_PARAM]   # the sediment amount column is a menu, not a number
-    mine = base_names.isin(cols) & (is_night == (timepoint == "Night"))
+    mine = base_names.isin(cols) & (is_night == (timepoint == SECOND_ROUND))
     existing = existing_all[mine].assign(parameter=base_names[mine])
     other_rows = existing_all[~mine]   # other timepoint / entry type, with their stored names untouched
     # Saved "water returned" answers for this timepoint. The checkbox rewrites them, so they are not passed through.
-    flag_rows = (base_names == PROBE_RETURNED_PARAM) & (is_night == (timepoint == "Night"))
+    flag_rows = (base_names == PROBE_RETURNED_PARAM) & (is_night == (timepoint == SECOND_ROUND))
     saved_flags = dict(zip(existing_all.loc[flag_rows, "aquarium_id"], existing_all.loc[flag_rows, "value"]))
     if probe_mode:
         other_rows = existing_all[~mine & ~flag_rows]
@@ -1386,13 +1389,13 @@ def entry_tab():
                     v = SEDIMENT_LEVEL_OF.get(r[p]) if p == SEDIMENT_AMOUNT_PARAM else float(r[p])
                     if v is None:
                         continue
-                    rows.append({"aquarium_id": aq, "parameter": p + (NIGHT_TAG if timepoint == "Night" else ""), "value": float(v),
+                    rows.append({"aquarium_id": aq, "parameter": p + (NIGHT_TAG if timepoint == SECOND_ROUND else ""), "value": float(v),
                                  "sample_time": t, "notes": note})
             # Older entries with no saved answer stay that way unless the box is ticked (they keep the old rule)
             older = aq in existing_ids and aq not in saved_flags
             probed_row = any(x["parameter"].removesuffix(NIGHT_TAG) not in RECORD_ONLY_PARAMS for x in rows[n_before:])
             if probe_mode and aq != REPL_ID and probed_row and (returned or not older):
-                rows.append({"aquarium_id": aq, "parameter": PROBE_RETURNED_PARAM + (NIGHT_TAG if timepoint == "Night" else ""),
+                rows.append({"aquarium_id": aq, "parameter": PROBE_RETURNED_PARAM + (NIGHT_TAG if timepoint == SECOND_ROUND else ""),
                              "value": float(returned), "sample_time": t, "notes": note})
             if note and len(rows) == n_before:
                 errors.append(f"Aquarium {aq} has a note but no values, so the note can't be saved "
