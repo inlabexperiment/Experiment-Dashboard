@@ -3426,18 +3426,27 @@ def photos_tab():
 #   pause banner on the dashboard, and the optional SLACK_WEBHOOK_URL secret.
 # Needs nothing new in requirements.txt.
 # ============================================================================
-SLACK_WEBHOOK_URL = str(secret("SLACK_WEBHOOK_URL", "") or "").strip()   # optional: lets the app post pause notices to Slack
+SLACK_WEBHOOK_URL = str(secret("SLACK_WEBHOOK_URL", "") or "").strip()                    # warnings channel (lets the app post pause notices)
+SLACK_WEBHOOK_URL_CRITICAL = str(secret("SLACK_WEBHOOK_URL_CRITICAL", "") or "").strip()  # optional: critical channel
 
 
 def slack_post(text):
-    """Post to the alerts channel. Returns None when it was sent, otherwise a short reason why not."""
+    """Post to the warnings channel AND (if set) the critical channel.
+    Returns None when everything was sent, otherwise a short reason why not."""
     if not SLACK_WEBHOOK_URL:
         return "SLACK_WEBHOOK_URL is not set in this app's secrets (app settings -> Secrets)"
-    try:
-        r = requests.post(SLACK_WEBHOOK_URL, json={"text": text}, timeout=10)
-        return None if r.ok else f"Slack answered {r.status_code}: {r.text[:120]}"
-    except Exception as e:
-        return f"could not reach Slack: {e}"
+    targets = [("warnings channel", SLACK_WEBHOOK_URL)]
+    if SLACK_WEBHOOK_URL_CRITICAL and SLACK_WEBHOOK_URL_CRITICAL != SLACK_WEBHOOK_URL:
+        targets.append(("critical channel", SLACK_WEBHOOK_URL_CRITICAL))
+    problems = []
+    for name, url in targets:
+        try:
+            r = requests.post(url, json={"text": text}, timeout=10)
+            if not r.ok:
+                problems.append(f"{name}: Slack answered {r.status_code}: {r.text[:100]}")
+        except Exception as e:
+            problems.append(f"{name}: could not reach Slack: {e}")
+    return "; ".join(problems) or None
 
 
 def update_rows(table, params, row):
@@ -3539,12 +3548,15 @@ def _alerts_status():
     # Slack notices posted by this app (pause / resume). The checker has its own Slack setting in Supabase.
     if not SLACK_WEBHOOK_URL:
         st.warning("Pause / resume notices will NOT be posted to Slack: SLACK_WEBHOOK_URL is not set in this app's secrets.")
+    elif not SLACK_WEBHOOK_URL_CRITICAL:
+        st.info("Pause / resume notices go to one Slack channel only. To also post them to the critical channel, add "
+                "SLACK_WEBHOOK_URL_CRITICAL to this app's secrets.")
     if st.button("Send a test message to Slack", key="slack_test"):
-        err = slack_post("🧪 Test message from the dashboard app. Pause and resume notices will appear here.")
+        err = slack_post("🧪 Test message from the dashboard app. Pause and resume notices will appear in this channel.")
         if err:
             st.error(f"Not sent: {err}")
         else:
-            st.success("Sent - check the alerts channel.")
+            st.success("Sent - check the Slack channel(s).")
 
     status = cfg.get("status") or {}
     st.markdown("**Setpoints in force right now**")
