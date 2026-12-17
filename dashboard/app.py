@@ -716,6 +716,40 @@ def limit_series(rule, scheds, settle_s, t0, t1):
     return out
 
 
+def warn_band_rects(rule, scheds, settle_s, t0, t1):
+    """Rectangles (x0, x1, low, high) in epoch seconds / data units that shade the range INSIDE both warning limits.
+    Returns [] unless both warning limits are set (a one-sided limit is drawn as a line instead)."""
+    if rule.get("warn_low") is None or rule.get("warn_high") is None:
+        return []
+    off_lo, off_hi = float(rule["warn_low"]), float(rule["warn_high"])
+    if rule.get("mode") != "setpoint":
+        return [(t0, t1, off_lo, off_hi)]
+    lst = scheds.get(rule.get("setpoint_key"))
+    if not lst:
+        return []
+    times = _breakpoints(lst, settle_s, t0, t1) + [t1]
+    out = []
+    for a, b in zip(times[:-1], times[1:]):
+        band = _band_at(lst, a, settle_s)
+        if band is None:
+            continue
+        lo, hi = band[0] + off_lo, band[1] + off_hi
+        if out and out[-1][1] == a and abs(out[-1][2] - lo) < 1e-9 and abs(out[-1][3] - hi) < 1e-9:
+            out[-1] = (out[-1][0], b, lo, hi)      # merge neighbours with identical limits
+        else:
+            out.append((a, b, lo, hi))
+    return out
+
+
+def _rgba(color, alpha):
+    c = str(color).strip()
+    if c.startswith("#") and len(c) in (4, 7):
+        if len(c) == 4:
+            c = "#" + "".join(ch * 2 for ch in c[1:])
+        return f"rgba({int(c[1:3], 16)},{int(c[3:5], 16)},{int(c[5:7], 16)},{alpha})"
+    return f"rgba(136,136,136,{alpha})"
+
+
 def lights_off_intervals(x0, x1):
     """(start, end) pairs, in naive local time, when the lights are planned to be off between x0 and x1."""
     out = []
@@ -815,23 +849,48 @@ def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param
                     line=dict(color=palette.get(treat, FALLBACK_COLOR), width=1.2, dash="dot"),
                     hovertemplate=f"<b>{treat} plan</b><br>%{{x|%b %d}}: %{{y:g}} C<extra></extra>"))
 
-    # --- optional alert limits: amber dashed = warning, red dotted = critical, one pair per sensor group ---
+    # --- optional alert limits: shaded band = inside the WARNING limits (colour of the treatment it applies to);
+    #     red dashed lines = CRITICAL limits (red is not used for any treatment) ---
+    band_shapes = []
     if show_limits and limit_rules:
         scheds = _build_scheds(sp_actions or [])
-        cols_here = {f"{prefix}_{d}c" for d in sensor_devs}
+        crit_x, crit_y = [], []
         for rule in limit_rules:
-            if not cols_here.intersection(rule.get("sensors") or []):
+            devs_in = [d for d in sensor_devs if f"{prefix}_{d}c" in (rule.get("sensors") or [])]
+            if not devs_in:
                 continue
+            treats = list(dict.fromkeys(treat_of(f"{d}C") for d in devs_in))
             short = re.sub(r"\s*\(.*?\)", "", rule["group_name"]).strip()
+            color, label = (palette.get(treats[0], FALLBACK_COLOR), treats[0]) if len(treats) == 1 else ("#888888", short)
             series = limit_series(rule, scheds, settle_h * 3600, t_lo, t_hi)
-            for sev, label, color, dash, width in (("warn", "Warning limits", "#E6A100", "dash", 1.3),
-                                                   ("crit", "Critical limits", "#D62728", "dot", 1.6)):
-                xs, ys = series[sev]
-                if any(y is not None for y in ys):
+            rects = warn_band_rects(rule, scheds, settle_h * 3600, t_lo, t_hi)
+            if rects:
+                edge = _rgba(color, 0.6)
+                band_shapes += [dict(type="rect", xref="x", yref="y", x0=_t_local(ra), x1=_t_local(rb), y0=lo, y1=hi,
+                                     fillcolor=_rgba(color, 0.14), line=dict(color=edge, width=1), layer="below")
+                                for ra, rb, lo, hi in rects]
+                fig.add_trace(go.Scatter(x=[None], y=[None], mode="markers", hoverinfo="skip",
+                                         name=f"Warning limits - {label}",
+                                         marker=dict(symbol="square", size=12, color=_rgba(color, 0.3), line=dict(color=edge, width=1))))
+            else:   # only one warning limit is set: draw it as a line in the treatment colour
+                wx, wy = series["warn"]
+                if any(y is not None for y in wy):
                     fig.add_trace(go.Scatter(
-                        x=xs, y=ys, mode="lines", connectgaps=False, name=f"{label} - {short}",
-                        line=dict(color=color, width=width, dash=dash),
-                        hovertemplate=f"<b>{label} - {short}</b><br>%{{x|%b %d %H:%M}}: %{{y:.1f}}<extra></extra>"))
+                        x=wx, y=wy, mode="lines", connectgaps=False, name=f"Warning limit - {label}",
+                        line=dict(color=color, width=1.3, dash="dash"),
+                        hovertemplate=f"<b>Warning limit - {label}</b><br>%{{x|%b %d %H:%M}}: %{{y:.1f}}<extra></extra>"))
+            cx, cy = series["crit"]
+            if any(y is not None for y in cy):
+                if crit_x:
+                    crit_x.append(None)
+                    crit_y.append(None)
+                crit_x += cx
+                crit_y += cy
+        if any(y is not None for y in crit_y):
+            fig.add_trace(go.Scatter(
+                x=crit_x, y=crit_y, mode="lines", connectgaps=False, name="Critical limits",
+                line=dict(color="#D62728", width=1.6, dash="dash"),
+                hovertemplate="<b>Critical limit</b><br>%{x|%b %d %H:%M}: %{y:.1f}<extra></extra>"))
 
     # --- optional grey background for the planned lights-off periods (drawn behind everything) ---
     shapes = []
@@ -861,7 +920,7 @@ def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param
         title=dict(text=title, font=dict(size=16)),
         height=460, margin=dict(l=10, r=10, t=40, b=10), hovermode="closest",
         yaxis=dict(title=ytitle), xaxis=dict(range=x_range),
-        legend=dict(orientation="h", y=-0.15, groupclick="toggleitem"), shapes=shapes,
+        legend=dict(orientation="h", y=-0.15, groupclick="toggleitem"), shapes=shapes + band_shapes,
     )
     if overlay_param and not same_axis:
         layout["yaxis2"] = dict(title=overlay_param, overlaying="y", side="right", showgrid=False)
@@ -977,8 +1036,8 @@ def continuous_section():
                           help="Dashed lines on the temperature plots: the setpoints actually in force, as entered on the "
                                "Alerts page, including each daily step of a change.")
     show_limits = o2.checkbox("Show alert limits", key="show_limits",
-                              help="Amber dashed = warning limits, red dotted = critical limits, for each sensor group "
-                                   "(set on the Alerts page). Click a legend entry to hide it.")
+                              help="Shaded band = inside the warning limits, in the colour of the devices it applies to. "
+                                   "Red dashed lines = critical limits. Set on the Alerts page.")
     show_weekends = o3.checkbox("Mark weekends", key="show_weekends",
                                 help="Orange band with dotted edges on the sensor plots for every Saturday and Sunday "
                                      "(display time). Can be combined with the lights-off shading.")
@@ -1001,8 +1060,9 @@ def continuous_section():
     if show_sp and not sp_actions:
         st.caption("No setpoint changes have been entered on the Alerts page yet, so no setpoint lines can be drawn.")
     if show_limits:
-        st.caption("Alert limits are the CURRENT limits (Alerts page), applied across the whole date range. "
-                   "Temperature limits follow the setpoint steps; CO2 limits are fixed values.")
+        st.caption("Alert limits: shaded band = inside the warning limits (colour = the devices it applies to); red dashed = critical "
+                   "limits. They use today's limits (Alerts page) on every date, so you can see what they WOULD have flagged. "
+                   "Temperature limits follow the setpoint changes entered on the Setpoints tab, including past ones.")
 
     manual = {}
     try:
