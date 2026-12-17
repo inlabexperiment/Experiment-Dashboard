@@ -3530,15 +3530,21 @@ def _alerts_status():
         st.warning("The checker has not run yet.")
     else:
         age = pd.Timestamp.now(tz="UTC") - pd.Timestamp(last)
-        (st.error if age > pd.Timedelta(minutes=20) else st.success)(
-            f"Checker last ran {fmt_age(age)} ago" + (" - it should run every 5 minutes, check cron-job.org." if age > pd.Timedelta(minutes=20) else "."))
+        msg = f"Checker last ran {fmt_age(age)} ago"
+        if age > pd.Timedelta(minutes=20):
+            st.error(msg + " - it should run every 5 minutes, check cron-job.org.")
+        else:
+            st.success(msg + ".")
 
     # Slack notices posted by this app (pause / resume). The checker has its own Slack setting in Supabase.
     if not SLACK_WEBHOOK_URL:
         st.warning("Pause / resume notices will NOT be posted to Slack: SLACK_WEBHOOK_URL is not set in this app's secrets.")
     if st.button("Send a test message to Slack", key="slack_test"):
         err = slack_post("🧪 Test message from the dashboard app. Pause and resume notices will appear here.")
-        (st.error(f"Not sent: {err}") if err else st.success("Sent - check the alerts channel."))
+        if err:
+            st.error(f"Not sent: {err}")
+        else:
+            st.success("Sent - check the alerts channel.")
 
     status = cfg.get("status") or {}
     st.markdown("**Setpoints in force right now**")
