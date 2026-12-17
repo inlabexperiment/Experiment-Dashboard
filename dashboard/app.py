@@ -582,6 +582,140 @@ def setpoint_steps(x0, x1, which):
     return xs, ys
 
 
+# ============================================================================
+# DASHBOARD OVERLAYS: actual setpoints + alert limits on the continuous plots
+# Paste this whole block into app.py, directly BELOW the setpoint_steps() function
+# (just above lights_off_intervals). Then make the 4 edits listed in the guide.
+# It mirrors the checker's logic (alert-check/index.ts), so the lines you see are
+# the limits the checker really uses.
+# ============================================================================
+@st.cache_data(ttl=120, show_spinner=False)
+def load_alert_overlay():
+    """(alert groups, setpoint changes, settling hours); empty lists if the alert tables are not set up yet."""
+    try:
+        rules = [r for r in select_all("alert_rules_current", {"select": "*"}) if r.get("active", True)]
+        actions = select_all("setpoint_actions", {"select": "*", "order": "start_ts.asc"})
+        cfg = select_all("alert_settings", {"select": "settle_hours"})
+        return rules, actions, (float(cfg[0]["settle_hours"]) if cfg else 12.0)
+    except Exception:
+        return [], [], 12.0
+
+
+def _build_scheds(actions):
+    """{'Ambient': [change, ...], 'Elevated': [...]} with times as epoch seconds, oldest change first."""
+    out = {}
+    for a in sorted(actions, key=lambda r: pd.Timestamp(r["start_ts"])):
+        lst = out.setdefault(a["setpoint_key"], [])
+        to = float(a["to_value"])
+        known = a.get("from_value") is not None or bool(lst)
+        frm = float(a["from_value"]) if a.get("from_value") is not None else (lst[-1]["to"] if lst else to)
+        lst.append({"start": pd.Timestamp(a["start_ts"]).timestamp(), "from": frm, "to": to, "from_known": known,
+                    "steps": max(1, int(a.get("steps") or 1)), "step_s": float(a.get("step_hours") or 24) * 3600.0})
+    return out
+
+
+def _step_index(cur, t):
+    e = t - cur["start"]
+    return e, min(cur["steps"], int(e // cur["step_s"]) + 1)
+
+
+def _setpoint_at(lst, t):
+    """The nominal setpoint (the value the latest step has reached) at epoch time t; None if unknown."""
+    if not lst:
+        return None
+    cur = lst[0]
+    for s in lst:
+        if s["start"] <= t:
+            cur = s
+    e, k = _step_index(cur, t)
+    if e < 0:
+        return cur["from"] if cur["from_known"] else None
+    return cur["from"] + (cur["to"] - cur["from"]) * k / cur["steps"]
+
+
+def _band_at(lst, t, settle_s):
+    """(low, high) of the range the water is allowed to be in at time t, before the +/- offsets are applied:
+    during a change, from the previous step to the current step; narrows to the target after the settling time."""
+    if not lst:
+        return None
+    cur = lst[0]
+    for s in lst:
+        if s["start"] <= t:
+            cur = s
+    e, k = _step_index(cur, t)
+    if e < 0:
+        return (cur["from"], cur["from"])
+    val = lambda i: cur["from"] + (cur["to"] - cur["from"]) * i / cur["steps"]
+    if k >= cur["steps"] and e >= (cur["steps"] - 1) * cur["step_s"] + settle_s:
+        return (cur["to"], cur["to"])
+    a, b = val(k - 1), val(k)
+    return (min(a, b), max(a, b))
+
+
+def _breakpoints(lst, settle_s, t0, t1):
+    pts = {t0}
+    for s in lst or []:
+        times = [s["start"] + i * s["step_s"] for i in range(s["steps"])]
+        times.append(s["start"] + (s["steps"] - 1) * s["step_s"] + settle_s)
+        pts.update(t for t in times if t0 < t < t1)
+    return sorted(pts)
+
+
+def _step_xy(times, f, t1):
+    """Step-line points (epoch seconds) of f over [times[0], t1]; None values break the line."""
+    xs, ys = [], []
+    for i, t in enumerate(times):
+        nxt = times[i + 1] if i + 1 < len(times) else t1
+        v = f(t)
+        if v is None:
+            if xs and xs[-1] is not None:
+                xs.append(None)
+                ys.append(None)
+            continue
+        xs += [t, nxt]
+        ys += [v, v]
+    return xs, ys
+
+
+def _t_local(t):
+    return None if t is None else pd.Timestamp(t, unit="s", tz="UTC").tz_convert(DISPLAY_TZ).tz_localize(None)
+
+
+def actual_setpoint_xy(lst, settle_s, t0, t1):
+    if not lst:
+        return [], []
+    xs, ys = _step_xy(_breakpoints(lst, settle_s, t0, t1), lambda t: _setpoint_at(lst, t), t1)
+    return [_t_local(x) for x in xs], ys
+
+
+def limit_series(rule, scheds, settle_s, t0, t1):
+    """{'warn': (xs, ys), 'crit': (xs, ys)}; the low and high limit of each kind share one trace (a gap between them)."""
+    setpoint_mode = rule.get("mode") == "setpoint"
+    lst = scheds.get(rule.get("setpoint_key")) if setpoint_mode else None
+    times = _breakpoints(lst, settle_s, t0, t1) if lst else [t0]
+    out = {}
+    for sev, fields in (("warn", ("warn_low", "warn_high")), ("crit", ("crit_low", "crit_high"))):
+        xs, ys = [], []
+        for side, fld in enumerate(fields):
+            if rule.get(fld) is None:
+                continue
+            off = float(rule[fld])
+
+            def f(t, off=off, side=side):
+                if not setpoint_mode:
+                    return off
+                b = _band_at(lst, t, settle_s)
+                return None if b is None else b[side] + off
+            sx, sy = _step_xy(times, f, t1)
+            if xs and sx:
+                xs.append(None)
+                ys.append(None)
+            xs += sx
+            ys += sy
+        out[sev] = ([_t_local(x) for x in xs], ys)
+    return out
+
+
 def lights_off_intervals(x0, x1):
     """(start, end) pairs, in naive local time, when the lights are planned to be off between x0 and x1."""
     out = []
@@ -598,7 +732,8 @@ def lights_off_intervals(x0, x1):
 
 
 def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param, manual_df, avg_mode,
-                 manual_only=False, connect=False, show_setpoints=False, show_lights=False, show_weekends=False):
+                 manual_only=False, connect=False, show_setpoints=False, show_lights=False, show_weekends=False,
+                 show_plan=False, show_limits=False, sp_actions=None, limit_rules=None, settle_h=12.0):
     fig = go.Figure()
     palette = palette_for(devices)
     sensor_devs = [d for d in devices if prefix == "temp" or d in CO2_DEVICES]
@@ -656,16 +791,47 @@ def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param
                 ))
                 n_traces += 1
 
-    # --- optional planned setpoints (temperature plots only): one dashed step line per treatment ---
-    if show_setpoints and prefix == "temp":
+    # --- optional setpoints actually in force (entered on the Alerts page): dashed step line per treatment ---
+    if (show_setpoints and prefix == "temp" and sp_actions) or (show_limits and limit_rules):
+        t_lo, t_hi = local_to_utc(x_range[0]).timestamp(), local_to_utc(x_range[1]).timestamp()
+    if show_setpoints and prefix == "temp" and sp_actions:
+        scheds = _build_scheds(sp_actions)
+        for treat in dict.fromkeys(treat_of(f"{d}C") for d in sensor_devs):
+            xs, ys = actual_setpoint_xy(scheds.get("Ambient" if treat == "Ambient" else "Elevated"), settle_h * 3600, t_lo, t_hi)
+            if any(y is not None for y in ys):
+                fig.add_trace(go.Scatter(
+                    x=xs, y=ys, mode="lines", connectgaps=False, legendgroup=treat, name=f"{treat} - setpoint",
+                    line=dict(color=palette.get(treat, FALLBACK_COLOR), width=1.8, dash="dash"),
+                    hovertemplate=f"<b>{treat} setpoint</b><br>%{{x|%b %d %H:%M}}: %{{y:g}} C<extra></extra>"))
+
+    # --- optional original monthly plan (SETPOINT_PLAN in app.py), faint dotted for comparison ---
+    if show_plan and prefix == "temp":
         for treat in dict.fromkeys(treat_of(f"{d}C") for d in sensor_devs):
             xs, ys = setpoint_steps(x_range[0], x_range[1], "Ambient" if treat == "Ambient" else "elevated")
             if any(y is not None for y in ys):
                 fig.add_trace(go.Scatter(
-                    x=xs, y=ys, mode="lines", connectgaps=False, legendgroup=treat,
-                    name=f"{treat} - setpoint (plan)",
-                    line=dict(color=palette.get(treat, FALLBACK_COLOR), width=1.5, dash="dash"),
-                    hovertemplate=f"<b>{treat} setpoint</b><br>%{{x|%b %d}}: %{{y:g}} C<extra></extra>"))
+                    x=xs, y=ys, mode="lines", connectgaps=False, legendgroup=treat, opacity=0.55,
+                    name=f"{treat} - original plan",
+                    line=dict(color=palette.get(treat, FALLBACK_COLOR), width=1.2, dash="dot"),
+                    hovertemplate=f"<b>{treat} plan</b><br>%{{x|%b %d}}: %{{y:g}} C<extra></extra>"))
+
+    # --- optional alert limits: amber dashed = warning, red dotted = critical, one pair per sensor group ---
+    if show_limits and limit_rules:
+        scheds = _build_scheds(sp_actions or [])
+        cols_here = {f"{prefix}_{d}c" for d in sensor_devs}
+        for rule in limit_rules:
+            if not cols_here.intersection(rule.get("sensors") or []):
+                continue
+            short = re.sub(r"\s*\(.*?\)", "", rule["group_name"]).strip()
+            series = limit_series(rule, scheds, settle_h * 3600, t_lo, t_hi)
+            for sev, label, color, dash, width in (("warn", "Warning limits", "#E6A100", "dash", 1.3),
+                                                   ("crit", "Critical limits", "#D62728", "dot", 1.6)):
+                xs, ys = series[sev]
+                if any(y is not None for y in ys):
+                    fig.add_trace(go.Scatter(
+                        x=xs, y=ys, mode="lines", connectgaps=False, name=f"{label} - {short}",
+                        line=dict(color=color, width=width, dash=dash),
+                        hovertemplate=f"<b>{label} - {short}</b><br>%{{x|%b %d %H:%M}}: %{{y:.1f}}<extra></extra>"))
 
     # --- optional grey background for the planned lights-off periods (drawn behind everything) ---
     shapes = []
@@ -805,24 +971,38 @@ def continuous_section():
     ov_co2 = c2.selectbox("Overlay manual data on CO2 plots", ["None"] + MANUAL_PARAMS, key="ov_co2")
     line_mode = c3.radio("Sensor lines", ["Each device", "Treatment average"], horizontal=True)
     avg_mode = line_mode == "Treatment average"
-    # Optional extras from SETPOINT_PLAN (off by default).
+    # Optional extras (all off by default).
     o1, o2, o3 = st.columns(3)
-    show_sp = o1.checkbox("Show planned temperature setpoints", key="show_sp",
-                          help="Dashed lines on the temperature plots: the target water temperature for each treatment, by month.")
-    show_lights = o2.checkbox("Shade lights-off periods", key="show_lights",
-                              help="Grey background on the sensor plots when the lights are planned to be off.")
+    show_sp = o1.checkbox("Show setpoints", key="show_sp",
+                          help="Dashed lines on the temperature plots: the setpoints actually in force, as entered on the "
+                               "Alerts page, including each daily step of a change.")
+    show_limits = o2.checkbox("Show alert limits", key="show_limits",
+                              help="Amber dashed = warning limits, red dotted = critical limits, for each sensor group "
+                                   "(set on the Alerts page). Click a legend entry to hide it.")
     show_weekends = o3.checkbox("Mark weekends", key="show_weekends",
                                 help="Orange band with dotted edges on the sensor plots for every Saturday and Sunday "
                                      "(display time). Can be combined with the lights-off shading.")
+    p1, p2, _p3 = st.columns(3)
+    show_lights = p1.checkbox("Shade lights-off periods", key="show_lights",
+                              help="Grey background on the sensor plots when the lights are planned to be off.")
+    show_plan = p2.checkbox("Show original monthly plan", key="show_plan",
+                            help="Faint dotted lines: the monthly plan in SETPOINT_PLAN (app.py), for comparison with the "
+                                 "setpoints actually used.")
     lights_ok = (end_d - start_d).days <= SHADE_MAX_DAYS
-    # Footnote needed if setpoints are shown and the date range touches a month where Ambient is the chillers' limit.
-    limit_note = show_sp and start_d <= end_d and any(
+    # Footnote needed if the original plan is shown and the date range touches a month where Ambient is the chillers' limit.
+    limit_note = show_plan and start_d <= end_d and any(
         str(m) in CHILLER_LIMIT_MONTHS for m in pd.period_range(start_d, end_d, freq="M"))
+    alert_rules, sp_actions, settle_h = load_alert_overlay() if (show_sp or show_limits) else ([], [], 12.0)
     if show_lights and not lights_ok:
         st.caption(f"Lights shading is only drawn for date ranges of {SHADE_MAX_DAYS} days or less.")
-    if show_sp or show_lights:
+    if show_lights or show_plan:
         st.caption(f"Plan values cover {min(SETPOINT_PLAN)} to {max(SETPOINT_PLAN)} (SETPOINT_PLAN in app.py); "
                    "nothing is drawn for dates outside that.")
+    if show_sp and not sp_actions:
+        st.caption("No setpoint changes have been entered on the Alerts page yet, so no setpoint lines can be drawn.")
+    if show_limits:
+        st.caption("Alert limits are the CURRENT limits (Alerts page), applied across the whole date range. "
+                   "Temperature limits follow the setpoint steps; CO2 limits are fixed values.")
 
     manual = {}
     try:
@@ -852,7 +1032,8 @@ def continuous_section():
                 pd.Timedelta(seconds=max(15 * 60, 5 * bucket)), ytitle, title,
                 None if ov == "None" else ov, manual[prefix], avg_mode,
                 show_setpoints=show_sp, show_lights=show_lights and lights_ok,
-                show_weekends=show_weekends)
+                show_weekends=show_weekends, show_plan=show_plan, show_limits=show_limits,
+                sp_actions=sp_actions, limit_rules=alert_rules, settle_h=settle_h)
             st.plotly_chart(fig, use_container_width=True)
             if prefix == "temp" and limit_note:
                 st.caption("* The Ambient setpoint of 3 C in Feb and Mar 2027 is as low as the chillers can go, "
