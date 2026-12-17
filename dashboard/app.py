@@ -849,12 +849,14 @@ def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param
                     line=dict(color=palette.get(treat, FALLBACK_COLOR), width=1.2, dash="dot"),
                     hovertemplate=f"<b>{treat} plan</b><br>%{{x|%b %d}}: %{{y:g}} C<extra></extra>"))
 
-    # --- optional alert limits: shaded band = inside the WARNING limits (colour of the treatment it applies to);
-    #     red dashed lines = CRITICAL limits (red is not used for any treatment) ---
+    # --- optional alert limits. Every sensor group on the plot gets its OWN line style (dotted, dash-dotted, ...), used for both
+    #     its warning limits (line in the treatment colour) and its critical limits (red), so overlapping groups can be told apart.
+    #     The faint shading marks the range inside the warning limits. ---
     band_shapes = []
     if show_limits and limit_rules:
         scheds = _build_scheds(sp_actions or [])
-        crit_x, crit_y = [], []
+        group_dashes = ["dot", "dashdot", "longdash", "longdashdot"]
+        gi = 0
         for rule in limit_rules:
             devs_in = [d for d in sensor_devs if f"{prefix}_{d}c" in (rule.get("sensors") or [])]
             if not devs_in:
@@ -862,35 +864,19 @@ def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param
             treats = list(dict.fromkeys(treat_of(f"{d}C") for d in devs_in))
             short = re.sub(r"\s*\(.*?\)", "", rule["group_name"]).strip()
             color, label = (palette.get(treats[0], FALLBACK_COLOR), treats[0]) if len(treats) == 1 else ("#888888", short)
+            dash = group_dashes[gi % len(group_dashes)]
+            gi += 1
             series = limit_series(rule, scheds, settle_h * 3600, t_lo, t_hi)
-            rects = warn_band_rects(rule, scheds, settle_h * 3600, t_lo, t_hi)
-            if rects:
-                edge = _rgba(color, 0.6)
-                band_shapes += [dict(type="rect", xref="x", yref="y", x0=_t_local(ra), x1=_t_local(rb), y0=lo, y1=hi,
-                                     fillcolor=_rgba(color, 0.14), line=dict(color=edge, width=1), layer="below")
-                                for ra, rb, lo, hi in rects]
-                fig.add_trace(go.Scatter(x=[None], y=[None], mode="markers", hoverinfo="skip",
-                                         name=f"Warning limits - {label}",
-                                         marker=dict(symbol="square", size=12, color=_rgba(color, 0.3), line=dict(color=edge, width=1))))
-            else:   # only one warning limit is set: draw it as a line in the treatment colour
-                wx, wy = series["warn"]
-                if any(y is not None for y in wy):
+            band_shapes += [dict(type="rect", xref="x", yref="y", x0=_t_local(ra), x1=_t_local(rb), y0=lo, y1=hi,
+                                 fillcolor=_rgba(color, 0.10), line=dict(width=0), layer="below")
+                            for ra, rb, lo, hi in warn_band_rects(rule, scheds, settle_h * 3600, t_lo, t_hi)]
+            for sev, nm, line_color, width in (("warn", "Warning limits", color, 1.5), ("crit", "Critical limits", "#D62728", 1.7)):
+                xs, ys = series[sev]
+                if any(y is not None for y in ys):
                     fig.add_trace(go.Scatter(
-                        x=wx, y=wy, mode="lines", connectgaps=False, name=f"Warning limit - {label}",
-                        line=dict(color=color, width=1.3, dash="dash"),
-                        hovertemplate=f"<b>Warning limit - {label}</b><br>%{{x|%b %d %H:%M}}: %{{y:.1f}}<extra></extra>"))
-            cx, cy = series["crit"]
-            if any(y is not None for y in cy):
-                if crit_x:
-                    crit_x.append(None)
-                    crit_y.append(None)
-                crit_x += cx
-                crit_y += cy
-        if any(y is not None for y in crit_y):
-            fig.add_trace(go.Scatter(
-                x=crit_x, y=crit_y, mode="lines", connectgaps=False, name="Critical limits",
-                line=dict(color="#D62728", width=1.6, dash="dash"),
-                hovertemplate="<b>Critical limit</b><br>%{x|%b %d %H:%M}: %{y:.1f}<extra></extra>"))
+                        x=xs, y=ys, mode="lines", connectgaps=False, name=f"{nm} - {label}",
+                        line=dict(color=line_color, width=width, dash=dash),
+                        hovertemplate=f"<b>{nm} - {label}</b><br>%{{x|%b %d %H:%M}}: %{{y:.1f}}<extra></extra>"))
 
     # --- optional grey background for the planned lights-off periods (drawn behind everything) ---
     shapes = []
@@ -1036,8 +1022,9 @@ def continuous_section():
                           help="Dashed lines on the temperature plots: the setpoints actually in force, as entered on the "
                                "Alerts page, including each daily step of a change.")
     show_limits = o2.checkbox("Show alert limits", key="show_limits",
-                              help="Shaded band = inside the warning limits, in the colour of the devices it applies to. "
-                                   "Red dashed lines = critical limits. Set on the Alerts page.")
+                              help="Each sensor group gets its own line style (dotted, dash-dotted, ...). Coloured lines = warning limits "
+                                   "(devices' colour), red lines = critical limits; faint shading = inside the warning limits. "
+                                   "Set on the Alerts page.")
     show_weekends = o3.checkbox("Mark weekends", key="show_weekends",
                                 help="Orange band with dotted edges on the sensor plots for every Saturday and Sunday "
                                      "(display time). Can be combined with the lights-off shading.")
@@ -1060,9 +1047,10 @@ def continuous_section():
     if show_sp and not sp_actions:
         st.caption("No setpoint changes have been entered on the Alerts page yet, so no setpoint lines can be drawn.")
     if show_limits:
-        st.caption("Alert limits: shaded band = inside the warning limits (colour = the devices it applies to); red dashed = critical "
-                   "limits. They use today's limits (Alerts page) on every date, so you can see what they WOULD have flagged. "
-                   "Temperature limits follow the setpoint changes entered on the Setpoints tab, including past ones.")
+        st.caption("Alert limits: each sensor group has its own line style (see the legend), with a coloured line for its "
+                   "warning limits and a red line of the same style for its critical limits; faint shading = inside the "
+                   "warning limits. They use today's limits (Alerts page) on every date, so you can see what they WOULD have "
+                   "flagged. Temperature limits follow the setpoint changes entered on the Setpoints tab, including past ones.")
 
     manual = {}
     try:
@@ -3442,12 +3430,14 @@ SLACK_WEBHOOK_URL = str(secret("SLACK_WEBHOOK_URL", "") or "").strip()   # optio
 
 
 def slack_post(text):
+    """Post to the alerts channel. Returns None when it was sent, otherwise a short reason why not."""
     if not SLACK_WEBHOOK_URL:
-        return
+        return "SLACK_WEBHOOK_URL is not set in this app's secrets (app settings -> Secrets)"
     try:
-        requests.post(SLACK_WEBHOOK_URL, json={"text": text}, timeout=10)
-    except Exception:
-        pass
+        r = requests.post(SLACK_WEBHOOK_URL, json={"text": text}, timeout=10)
+        return None if r.ok else f"Slack answered {r.status_code}: {r.text[:120]}"
+    except Exception as e:
+        return f"could not reach Slack: {e}"
 
 
 def update_rows(table, params, row):
@@ -3494,6 +3484,8 @@ def alerts_tab():
     st.subheader("Alerts")
     if st.session_state.get("flash_alerts"):
         st.success(st.session_state.pop("flash_alerts"))
+    if st.session_state.get("flash_alerts_warn"):
+        st.warning(st.session_state.pop("flash_alerts_warn"))
     st.text_input("Your name (saved with changes and shown in pause notices)", key="alert_user")
     t_status, t_pause, t_sp, t_thr, t_set, t_rec = st.tabs(
         ["Status", "Pause", "Setpoints", "Thresholds", "Timing & limits", "Recipients"])
@@ -3511,8 +3503,10 @@ def alerts_tab():
         _alerts_recipients()
 
 
-def _done(msg):
+def _done(msg, warn=None):
     st.session_state["flash_alerts"] = msg
+    if warn:
+        st.session_state["flash_alerts_warn"] = warn
     st.rerun()
 
 
@@ -3538,6 +3532,13 @@ def _alerts_status():
         age = pd.Timestamp.now(tz="UTC") - pd.Timestamp(last)
         (st.error if age > pd.Timedelta(minutes=20) else st.success)(
             f"Checker last ran {fmt_age(age)} ago" + (" - it should run every 5 minutes, check cron-job.org." if age > pd.Timedelta(minutes=20) else "."))
+
+    # Slack notices posted by this app (pause / resume). The checker has its own Slack setting in Supabase.
+    if not SLACK_WEBHOOK_URL:
+        st.warning("Pause / resume notices will NOT be posted to Slack: SLACK_WEBHOOK_URL is not set in this app's secrets.")
+    if st.button("Send a test message to Slack", key="slack_test"):
+        err = slack_post("🧪 Test message from the dashboard app. Pause and resume notices will appear here.")
+        (st.error(f"Not sent: {err}") if err else st.success("Sent - check the alerts channel."))
 
     status = cfg.get("status") or {}
     st.markdown("**Setpoints in force right now**")
@@ -3588,9 +3589,9 @@ def _alerts_pause():
                                         "reason": reason or None, "created_by": who})
             active_pauses.clear()
             scope = "all sensors" if not which else ", ".join(SENSORS[s] for s in which)
-            slack_post(f"⏸️ Alerts paused for {_dur(mins)} ({scope}){': ' + reason if reason else ''}"
-                       f"{' - by ' + who if who else ''}.")
-            _done(f"Alerts paused for {_dur(mins)}.")
+            err = slack_post(f"⏸️ Alerts paused for {_dur(mins)} ({scope}){': ' + reason if reason else ''}"
+                             f"{' - by ' + who if who else ''}.")
+            _done(f"Alerts paused for {_dur(mins)}.", warn=f"The pause is active, but the Slack notice was NOT sent: {err}" if err else None)
         except Exception as e:
             st.error(str(e))
     st.markdown("**Active pauses**")
@@ -3610,8 +3611,8 @@ def _alerts_pause():
             try:
                 update_rows("alert_pauses", {"id": f"eq.{r['id']}"}, {"paused_until": _utc_now_z(), "end_announced": True})
                 active_pauses.clear()
-                slack_post("▶️ Alert pause ended early. Alerts are active again.")
-                _done("Alerts resumed.")
+                err = slack_post("▶️ Alert pause ended early. Alerts are active again.")
+                _done("Alerts resumed.", warn=f"Alerts are on again, but the Slack notice was NOT sent: {err}" if err else None)
             except Exception as e:
                 st.error(str(e))
 
