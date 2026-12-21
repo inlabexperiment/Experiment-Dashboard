@@ -427,6 +427,20 @@ def load_continuous(start_iso, end_iso, bucket, tmin, tmax, cmin, cmax):
     return df.sort_values("ts").reset_index(drop=True)
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def load_general(start_iso, end_iso, bucket):
+    """Light (0 = off, 1 = on; mean per bin) and pressure (psi; median per bin) from the continuous table.
+    Needs the get_general_binned function in Supabase."""
+    rows = rpc("get_general_binned", {"p_start": start_iso, "p_end": end_iso, "p_bucket_seconds": int(bucket)})
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+    df["ts"] = pd.to_datetime(df["ts"], utc=True).dt.tz_convert(DISPLAY_TZ).dt.tz_localize(None)
+    for c in ("light", "pressure"):
+        df[c] = pd.to_numeric(df[c], errors="coerce") if c in df else np.nan
+    return df.sort_values("ts").reset_index(drop=True)
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def latest_reading():
     r = requests.get(
@@ -763,6 +777,32 @@ def lights_off_intervals(x0, x1):
                 out.append((a, b))
         day += pd.Timedelta(days=1)
     return out
+
+
+def shading_shapes(fig, x_range, show_lights, show_weekends):
+    """Background shapes for the planned lights-off periods and/or weekends (drawn behind everything), plus a dummy
+    legend entry for each. Returns the list of shapes for fig.update_layout(shapes=...)."""
+    shapes = []
+    if show_lights:
+        shapes = [dict(type="rect", xref="x", yref="paper", x0=a, x1=b, y0=0, y1=1,
+                       fillcolor="rgba(128,128,128,0.18)", line_width=0, layer="below")
+                  for a, b in lights_off_intervals(x_range[0], x_range[1])]
+        if shapes:  # a dummy point so "Lights off (plan)" shows up in the legend
+            fig.add_trace(go.Scatter(x=[None], y=[None], mode="markers", name="Lights off (plan)", hoverinfo="skip",
+                                     marker=dict(symbol="square", size=12, color="rgba(128,128,128,0.35)")))
+    if show_weekends:  # amber band + dotted edges (overlays the grey lights-off shading without hiding it)
+        weekends = weekend_intervals(x_range[0], x_range[1])
+        for a, b, starts_here, ends_here in weekends:
+            shapes.append(dict(type="rect", xref="x", yref="paper", x0=a, x1=b, y0=0, y1=1,
+                               fillcolor=WEEKEND_FILL, line_width=0, layer="below"))
+            for edge, draw in ((a, starts_here), (b, ends_here)):
+                if draw:
+                    shapes.append(dict(type="line", xref="x", yref="paper", x0=edge, x1=edge, y0=0, y1=1,
+                                       line=dict(color=WEEKEND_EDGE, width=1, dash="dot"), layer="below"))
+        if weekends:  # legend entry
+            fig.add_trace(go.Scatter(x=[None], y=[None], mode="markers", name="Weekend (Sat-Sun)", hoverinfo="skip",
+                                     marker=dict(symbol="square", size=12, color="rgba(255, 165, 0, 0.45)")))
+    return shapes
 
 
 def build_figure(df, prefix, devices, x_range, gap, ytitle, title, overlay_param, manual_df, avg_mode,
@@ -1371,9 +1411,58 @@ def continuous_export_section():
             st.caption("The dates or settings changed - click 'Prepare file' again.")
 
 
+def general_section():
+    """Sensors that are not specific to an experiment: air pressure and the room light."""
+    st.markdown("## General")
+    if start_d > end_d:
+        return
+    s_utc = local_to_utc(datetime.combine(start_d, time(0, 0)))
+    e_utc = local_to_utc(datetime.combine(end_d + timedelta(days=1), time(0, 0)))
+    span = (e_utc - s_utc).total_seconds()
+    bucket = RESOLUTIONS[res_name] or auto_bucket(span)
+    if span / bucket > 20000:
+        bucket = auto_bucket(span, 20000)
+    try:
+        df = load_general(s_utc.isoformat(), e_utc.isoformat(), bucket)
+    except Exception as e:
+        hint = (" The database function get_general_binned has not been created yet (run the SQL for it in Supabase)."
+                if any(k in str(e) for k in ("PGRST202", "404", "get_general_binned")) else "")
+        st.error(f"Could not load light and pressure data: {e}.{hint}")
+        return
+    if df.empty or df[["light", "pressure"]].notna().sum().sum() == 0:
+        st.info("No light or pressure data in this date range (the sensors started logging on 21 Dec 2026).")
+        return
+    x_range = [s_utc.tz_convert(DISPLAY_TZ).tz_localize(None), e_utc.tz_convert(DISPLAY_TZ).tz_localize(None)]
+    gap = pd.Timedelta(seconds=max(15 * 60, 5 * bucket))
+    indexed = df.set_index("ts")
+    fig = go.Figure()
+    lt = with_gaps(indexed["light"], gap)
+    fig.add_trace(go.Scatter(
+        x=lt.index, y=lt.values, mode="lines", name="Light (0 = off, 1 = on)", yaxis="y2", connectgaps=False,
+        line=dict(color="rgba(212,160,23,0.9)", width=1.5, shape="hv"), fill="tozeroy", fillcolor="rgba(240,200,60,0.25)",
+        hovertemplate="Light: %{y:.2f}<extra></extra>"))
+    pr = with_gaps(indexed["pressure"], gap)
+    fig.add_trace(go.Scatter(
+        x=pr.index, y=pr.values, mode="lines", name="Pressure (psi)", connectgaps=False,
+        line=dict(color="#1f5fa8", width=2), hovertemplate="Pressure: %{y:.1f} psi<extra></extra>"))
+    shapes = shading_shapes(fig, x_range, bool(st.session_state.get("show_lights")) and (end_d - start_d).days <= SHADE_MAX_DAYS,
+                            bool(st.session_state.get("show_weekends")))
+    fig.update_layout(
+        title=dict(text="Air pressure and light", font=dict(size=16)),
+        height=380, margin=dict(l=10, r=10, t=40, b=10), hovermode="x unified",
+        xaxis=dict(range=x_range),
+        yaxis=dict(title="Pressure (psi)", rangemode="tozero"),
+        yaxis2=dict(title="Light (0 = off, 1 = on)", overlaying="y", side="right", range=[0, 1.05], showgrid=False),
+        legend=dict(orientation="h", y=-0.15), shapes=shapes)
+    st.plotly_chart(fig, use_container_width=True)
+    st.caption(f"{bucket_label(bucket)} bins: pressure is the median reading; light is the average, i.e. the fraction "
+               "of the time the lights were on. Grey/amber shading follows the checkboxes above the experiment plots.")
+
+
 def dashboard_tab():
     alert_pause_banner()
     continuous_section()
+    general_section()
     corrections_notice()
     continuous_export_section()
     spot_check_section()
