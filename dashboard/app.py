@@ -160,6 +160,7 @@ CO2_COLS = [f"co2_{d}c" for d in CO2_DEVICES]
 VALUE_COLS = TEMP_COLS + CO2_COLS
 SENSORS = {f"temp_{d}c": f"Temperature - device {d} (aquarium {d}C)" for d in DEVICES}
 SENSORS.update({f"co2_{d}c": f"CO2 - device {d} (aquarium {d}C)" for d in CO2_DEVICES})
+SENSORS.update({"pressure": "Air pressure", "light": "Room light"})
 
 # Which devices belong to which experiment (treatments and contents come from metadata.csv)
 EXPERIMENTS = {"Macroplastics": [5, 6, 7, 8], "Microplastics": [1, 2, 3, 4]}
@@ -1460,6 +1461,11 @@ def general_section():
 
 
 def dashboard_tab():
+    try:
+        sync_light_schedule(tuple((m, v[0], v[1]) for m, v in SETPOINT_PLAN.items()))
+    except Exception as e:
+        if IS_EDITOR:
+            st.warning(f"The light schedule could not be copied to the alert system: {e}")
     alert_pause_banner()
     continuous_section()
     general_section()
@@ -3557,6 +3563,17 @@ def _dur(minutes):
     return f"{minutes} min" if minutes < 120 else f"{minutes // 60} h"
 
 
+# ---- copy the light times to Supabase, where the alert checker can read them --
+@st.cache_data(show_spinner=False)
+def sync_light_schedule(plan):   # runs again whenever SETPOINT_PLAN is edited
+    r = requests.post(f"{SUPABASE_URL}/rest/v1/light_schedule",
+                      headers=_headers({"Content-Type": "application/json",
+                                        "Prefer": "resolution=merge-duplicates,return=minimal"}),
+                      params={"on_conflict": "month"}, timeout=30,
+                      json=[{"month": m, "on_time": on, "off_time": off} for m, on, off in plan])
+    _check(r)
+
+
 # ---- pause banner (shown on the Dashboard to everyone) ----------------------
 @st.cache_data(ttl=30, show_spinner=False)
 def active_pauses():
@@ -3813,8 +3830,8 @@ def _rule_editor(r, new=False):
     rid = r.get("id", "new")
     k = lambda n: f"alr_{rid}_{n}"
     name = st.text_input("Group name", value=r.get("group_name", ""), key=k("name"), disabled=not new)
-    sensors = st.multiselect("Sensors in this group", list(SENSORS), format_func=SENSORS.get,
-                             default=[s for s in r.get("sensors", []) if s in SENSORS], key=k("sens"))
+    sensors = st.multiselect("Sensors in this group", [s for s in SENSORS if s != "light"], format_func=SENSORS.get,
+                             default=[s for s in r.get("sensors", []) if s in SENSORS and s != "light"], key=k("sens"))
     stored_mode = r.get("mode", "setpoint")
     mode = st.radio("Limits are given as", ["setpoint", "absolute"], horizontal=True, key=k("mode"),
                     index=0 if stored_mode == "setpoint" else 1,
@@ -3825,6 +3842,8 @@ def _rule_editor(r, new=False):
                               index=0 if r.get("setpoint_key", "Elevated") == "Elevated" else 1)
     co2_only = bool(sensors) and all(s.startswith("co2") for s in sensors)
     step, unit = (10.0, "ppm") if co2_only else (0.5, "C")
+    if sensors == ["pressure"]:
+        step, unit = 0.5, "psi"
 
     def num(label, field, low, col):
         v = _from_store(r.get(field), stored_mode, low)
@@ -3871,6 +3890,7 @@ def _rule_editor(r, new=False):
 
 
 def _alerts_thresholds():
+    st.caption("The room light is not listed here: it is checked against the light times in SETPOINT_PLAN.")
     st.caption("Temperature groups: limits are measured from the setpoint in force (set on the Setpoints tab), so they follow "
                "each step of a transition automatically. CO2 groups: fixed values. Each save is kept as history.")
     try:
@@ -3903,6 +3923,8 @@ def _alerts_settings():
         rem = b.number_input("Repeat unresolved CRITICAL alerts every (hours, 0 = never)", 0, 72, int(cfg.get("reminder_hours", 6)))
         settle = a.number_input("Settling time after the LAST step of a setpoint change (hours)", 0, 96, int(cfg.get("settle_hours", 12)),
                                 help="After the final step, the allowed band stays wide for this long while the water catches up.")
+        wiggle = b.number_input("Light: ignore this long either side of each switch time (min)", 0, 240,
+                                int(cfg.get("light_wiggle_minutes", 60)))
         st.markdown("**Implausible readings** (treated as a sensor fault, not as a real temperature / CO2 value)")
         c, d = st.columns(2)
         tmin = c.number_input("Temperature below (C)", value=float(cfg.get("temp_fault_min", 0)), step=1.0)
@@ -3916,7 +3938,7 @@ def _alerts_settings():
                 "alerts_enabled": enabled, "warn_minutes": int(warn), "crit_minutes": int(crit), "escalate_minutes": int(esc),
                 "no_data_minutes": int(nod), "uploader_down_minutes": int(upl), "reminder_hours": int(rem),
                 "settle_hours": int(settle), "temp_fault_min": tmin, "temp_fault_max": tmax,
-                "co2_fault_min": cmin, "co2_fault_max": cmax, "updated_at": _utc_now_z()})
+                "co2_fault_min": cmin, "co2_fault_max": cmax, "light_wiggle_minutes": int(wiggle), "updated_at": _utc_now_z()})
             _done("Saved.")
         except Exception as e:
             st.error(str(e))
