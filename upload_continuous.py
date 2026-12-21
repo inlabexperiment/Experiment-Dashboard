@@ -50,12 +50,38 @@ BATCH = 2000
 OVERLAP = pd.Timedelta(days=1)   # re-send the last day each run; duplicates are ignored
 STALE_AFTER = pd.Timedelta(hours=2)
 
-# The CSV has no header, so names are assigned here.
+# The CSV has no header, so names are assigned here. Its layout has changed over time, so each row is matched to
+# a layout by how many fields it has (LAYOUTS below). Only the columns in VALUE_COLS are uploaded.
 # CO2 columns are assumed to be in ascending device order (2, 4, 5, 7).
 TEMP_COLS = [f"temp_{i}c" for i in range(1, 9)]
 CO2_COLS = [f"co2_{d}c" for d in (2, 4, 5, 7)]
-VALUE_COLS = TEMP_COLS + CO2_COLS
+SENSOR_COLS = ["light", "pressure"]                    # new sensors: need matching columns in the Supabase table
+# light = calibrated 0 (off) to 1 (on); pressure = calibrated gauge pressure in psi.
+VALUE_COLS = TEMP_COLS + CO2_COLS + SENSOR_COLS        # what gets uploaded
 COLUMNS = ["date", "time"] + VALUE_COLS
+
+# Raw voltages and spare inputs are in the file but not uploaded. Add a name to VALUE_COLS (and a column to the
+# Supabase table) if you ever want one in the database.
+VOLT_TEMP_COLS = [f"volt_t{i}" for i in range(1, 9)]
+VOLT_CO2_COLS = [f"volt_co2_{d}" for d in (2, 4, 5, 7)]
+EXTRA_COLS = [f"extra_{i}" for i in range(1, 5)]
+FRONT = ["date", "time"] + TEMP_COLS + CO2_COLS         # always the first 14 fields
+VOLTS = VOLT_TEMP_COLS + VOLT_CO2_COLS + EXTRA_COLS     # 16 fields
+
+# Number of fields in the row -> its column names.
+# The calibrated light and pressure values sit right after CO2 (like a 5th and 6th CO2 sensor); their raw voltages
+# replaced extra_1 and extra_2 at the end of the row.
+VOLTS_NEW = VOLT_TEMP_COLS + VOLT_CO2_COLS + ["volt_light", "volt_pressure", "extra_3", "extra_4"]
+LAYOUTS = {
+    14: FRONT,                                          # until 27 Oct 2026: converted values only
+    30: FRONT + VOLTS,                                  # raw voltages + extras added
+    31: FRONT + ["light"] + VOLTS,                      # 21 Dec 2026, one test row while wiring in the sensors
+    32: FRONT + ["light", "pressure"] + VOLTS_NEW,      # 21 Dec 2026 onward
+}
+# Light and pressure were being wired in and tested before this time (logger clock); readings before it are not
+# calibrated, so they are not uploaded.
+SENSORS_CALIBRATED_FROM = pd.Timestamp("2026-12-21 13:32")
+MAX_FIELDS = 60
 
 HEADERS = {"apikey": SERVICE_KEY}
 if SERVICE_KEY.count(".") == 2:  # legacy JWT-style key (starts with "eyJ"); new sb_secret_ keys aren't JWTs
@@ -143,16 +169,29 @@ def read_logger_csv(path):
     if not lines:
         return pd.DataFrame(columns=COLUMNS)
     delim = "\t" if "\t" in lines[0] else ","
-    df = pd.read_csv(
+    raw = pd.read_csv(
         StringIO("".join(lines)),
         header=None,
-        names=COLUMNS,
-        usecols=range(len(COLUMNS)),
+        names=range(MAX_FIELDS),
         sep=delim,
         on_bad_lines="skip",
         dtype=str,
     )
-    return df
+    # Fields in each row = position of its last non-empty field (rows are padded with blanks to MAX_FIELDS).
+    filled = raw.notna().to_numpy()
+    width = pd.Series(MAX_FIELDS - filled[:, ::-1].argmax(axis=1), index=raw.index)
+    parts = []
+    for w, rows in raw.groupby(width):
+        names = LAYOUTS.get(w)
+        if names is None:
+            log.warning("%d rows have %d fields, which matches no known layout: only the first 14 columns "
+                        "(temperature and CO2) are used for them - update LAYOUTS", len(rows), w)
+            names = FRONT[:w]
+        part = rows.iloc[:, :len(names)]
+        part.columns = names
+        parts.append(part)
+    df = pd.concat(parts).sort_index()
+    return df.reindex(columns=COLUMNS)
 
 
 def to_utc(naive):
@@ -183,6 +222,7 @@ def prepare(df):
     stamp = df["date"].str.strip() + " " + df["time"].str.strip()
     df["naive"] = pd.to_datetime(stamp, format="%m/%d/%Y %I:%M %p", errors="coerce")
     df = df.dropna(subset=["naive"]).copy()
+    df.loc[df["naive"] < SENSORS_CALIBRATED_FROM, SENSOR_COLS] = np.nan
     if n_raw and len(df) < 0.99 * n_raw:
         log.warning("%d of %d rows had unreadable timestamps and were skipped", n_raw - len(df), n_raw)
 
