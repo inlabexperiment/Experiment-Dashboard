@@ -3664,6 +3664,21 @@ def _alerts_status():
         else:
             st.success("Sent - check the Slack channel(s).")
 
+    st.markdown("**Room light warnings**")
+    plan = SETPOINT_PLAN.get(f"{now_local_date():%Y-%m}")
+    if not plan:
+        st.warning("SETPOINT_PLAN has no light times for this month, so the room light is not being checked.")
+    else:
+        wig = int(cfg.get("light_wiggle_minutes", 60))
+        w = pd.Timedelta(minutes=wig)
+        on, off = _hm(plan[0]), _hm(plan[1])
+        clock = lambda t: f"{int(t.total_seconds() // 3600) % 24:02d}:{int(t.total_seconds() // 60) % 60:02d}"
+        st.info(f"This month the lights are planned ON at {plan[0]} and OFF at {plan[1]}. A warning is raised if the light is:\n"
+                f"- ON between {clock(off + w)} and {clock(on - w)}\n"
+                f"- OFF between {clock(on + w)} and {clock(off - w)}\n\n"
+                f"Nothing is checked within {wig} min of a switch time. A wrong state becomes a warning after "
+                f"{int(cfg.get('warn_minutes', 15))} min and critical after {int(cfg.get('escalate_minutes', 60))} min.")
+
     status = cfg.get("status") or {}
     st.markdown("**Setpoints in force right now**")
     sp = status.get("setpoints") or {}
