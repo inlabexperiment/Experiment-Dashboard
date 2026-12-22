@@ -3676,6 +3676,9 @@ def _alerts_status():
         st.info(f"This month the lights are planned ON at {plan[0]} and OFF at {plan[1]}. A warning is raised if the light is:\n"
                 f"- ON between {clock(off + w)} and {clock(on - w)}\n"
                 f"- OFF between {clock(on + w)} and {clock(off - w)}\n\n"
+                f"A reading of {float(cfg.get('light_on_level', 0.5)):g} or higher counts as ON; anything lower counts as OFF, "
+                f"so weaker spikes from room light or an opened enclosure are not treated as the lights being on. "
+                f"Change this under Timing & limits.\n\n"
                 f"Nothing is checked within {wig} min of a switch time. A wrong state becomes a warning after "
                 f"{int(cfg.get('warn_minutes', 15))} min and critical after {int(cfg.get('escalate_minutes', 60))} min.")
 
@@ -3940,6 +3943,8 @@ def _alerts_settings():
                                 help="After the final step, the allowed band stays wide for this long while the water catches up.")
         wiggle = b.number_input("Light: ignore this long either side of each switch time (min)", 0, 240,
                                 int(cfg.get("light_wiggle_minutes", 60)))
+        light_level = a.number_input("Light: a reading at or above this counts as ON", 0.05, 1.0,
+                                     float(cfg.get("light_on_level", 0.5)), step=0.05)
         st.markdown("**Implausible readings** (treated as a sensor fault, not as a real temperature / CO2 value)")
         c, d = st.columns(2)
         tmin = c.number_input("Temperature below (C)", value=float(cfg.get("temp_fault_min", 0)), step=1.0)
@@ -3953,7 +3958,7 @@ def _alerts_settings():
                 "alerts_enabled": enabled, "warn_minutes": int(warn), "crit_minutes": int(crit), "escalate_minutes": int(esc),
                 "no_data_minutes": int(nod), "uploader_down_minutes": int(upl), "reminder_hours": int(rem),
                 "settle_hours": int(settle), "temp_fault_min": tmin, "temp_fault_max": tmax,
-                "co2_fault_min": cmin, "co2_fault_max": cmax, "light_wiggle_minutes": int(wiggle), "updated_at": _utc_now_z()})
+                "co2_fault_min": cmin, "co2_fault_max": cmax, "light_wiggle_minutes": int(wiggle), "light_on_level": float(light_level), "updated_at": _utc_now_z()})
             _done("Saved.")
         except Exception as e:
             st.error(str(e))
